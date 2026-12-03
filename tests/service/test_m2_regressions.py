@@ -121,11 +121,16 @@ class M2RegressionTest(ServiceCase):
 
     def test_jira_comment_scan_limit_fails_closed(self):
         connector = self.service.connectors["jira"]
-        with patch.object(connector, "_call", return_value=response({"comments": [
-                {"id": i, "body": "human", "author": {"accountId": "human"}} for i in range(100)],
-                "total": 1001})):
-            with self.assertRaises(ClientError):
+        def page(*args, query):
+            start = query["startAt"]
+            return response({"comments": [
+                {"id": i, "body": "human", "author": {"accountId": "human"}}
+                for i in range(start, start + 100)], "startAt": start, "total": 1001})
+
+        with patch.object(connector, "_call", side_effect=page) as request:
+            with self.assertRaisesRegex(ClientError, "comment_listing_incomplete"):
                 connector.list_comments("jira:10001")
+        self.assertEqual(request.call_count, 10)
 
     def test_jira_downtime_over_seven_days_is_not_clamped(self):
         connector = self.service.connectors["jira"]
