@@ -5,6 +5,8 @@ from .base import ResourceNotAllowed
 
 
 class BitbucketJiraBackend:
+    strict_create_readback = True
+
     def __init__(self, bitbucket, jira):
         self.bitbucket = bitbucket
         self.jira = jira
@@ -50,6 +52,10 @@ class BitbucketJiraBackend:
         target, native_id = self._decode(rid, comment_id)
         comment = self.jira.get_comment(target, native_id)
         return self._encode(target, comment) if comment else None
+
+    def comment_matches(self, rid, comment_id, doc, marker):
+        target, native_id = self._decode(rid, comment_id)
+        return self.jira.comment_matches(target, native_id, doc, marker)
 
     def create_comment(self, rid, doc, marker):
         target = self._target(rid)

@@ -51,10 +51,19 @@ class WorkerHealth:
         with self._lock:
             self._stopped = True
 
-    def ready(self) -> bool:
+    def snapshot(self) -> dict:
         with self._lock:
-            return (not self._stopped and self._last_progress is not None
-                    and self._clock() - self._last_progress <= self._stale_after)
+            age = None if self._last_progress is None else max(0.0, self._clock() - self._last_progress)
+            if self._stopped:
+                state = "stopped"
+            elif age is None:
+                state = "starting"
+            else:
+                state = "stale" if age > self._stale_after else "healthy"
+            return {"state": state, "last_progress_age_seconds": round(age, 3) if age is not None else None}
+
+    def ready(self) -> bool:
+        return self.snapshot()["state"] == "healthy"
 
 
 def worker_loop(service: Service, reconcile_seconds: float, stop: threading.Event,
@@ -138,7 +147,8 @@ def main(argv=None) -> int:
     # bounds the readiness signal, not upstream request or analysis timeouts.
     health = WorkerHealth(stale_after=900.0)
     app = create_app(service, status_token=os.environ.get("AGENT_SERVICE_STATUS_TOKEN"),
-                     worker_ready=health.ready)
+                     worker_ready=health.ready, worker_status=health.snapshot,
+                     reconcile_seconds=config.reconcile_seconds)
     server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
 
     def run_worker():

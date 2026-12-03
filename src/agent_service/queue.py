@@ -43,7 +43,8 @@ class _Connection(sqlite3.Connection):
 
 class Limits:
     def __init__(self, *, lease_seconds=300.0, max_analysis_attempts=4, max_publish_attempts=6,
-                 backoff_base=5.0, backoff_cap=900.0, job_deadline_seconds=3600.0, create_settle_seconds=30.0):
+                 backoff_base=5.0, backoff_cap=900.0, job_deadline_seconds=3600.0, create_settle_seconds=30.0,
+                 refresh_scan_limit=32, refresh_max_pending=32):
         self.lease_seconds = lease_seconds
         self.max_analysis_attempts = max_analysis_attempts
         self.max_publish_attempts = max_publish_attempts
@@ -51,6 +52,11 @@ class Limits:
         self.backoff_cap = backoff_cap
         self.job_deadline_seconds = job_deadline_seconds
         self.create_settle_seconds = create_settle_seconds
+        for value in (refresh_scan_limit, refresh_max_pending):
+            if type(value) is not int or not 1 <= value <= 1000:
+                raise ValueError("invalid_refresh_limit")
+        self.refresh_scan_limit = refresh_scan_limit
+        self.refresh_max_pending = refresh_max_pending
 
     def backoff(self, attempts: int) -> float:
         return min(self.backoff_base * (2 ** max(attempts - 1, 0)), self.backoff_cap)
@@ -301,50 +307,118 @@ class ServiceStore:
                               version_digest=row["version"][:16], reason=reason)
         return len(rows)
 
-    def jira_graph_refresh_candidates(self):
-        """Only current, published, successful Jira analysis results can be refreshed."""
-        with self._connect() as c:
-            rows = c.execute(
-                "SELECT r.resource_id, r.generation, r.version, r.snapshot, j.job_id, b.value AS graph_basis "
-                "FROM resources r JOIN jobs j USING(resource_id) "
-                "LEFT JOIN checkpoints b ON b.name='jira_graph_basis:' || j.job_id "
-                "WHERE r.kind='jira' AND r.closed=0 AND r.comment_id IS NOT NULL "
-                "AND r.published_generation=r.generation AND j.generation=r.generation AND j.state='DONE' "
-                "AND json_extract(j.result, '$.status') NOT IN ('FAILED','SUPERSEDED') ORDER BY r.resource_id")
-            return [dict(row) | {"snapshot": json.loads(row["snapshot"])} for row in rows]
+    def _refresh_slots(self, c):
+        pending = c.execute(
+            "SELECT count(*) FROM jobs j JOIN resources r USING(resource_id) "
+            "JOIN checkpoints b ON b.name='background_job:' || j.job_id "
+            "WHERE r.closed=0 AND j.generation=r.generation AND j.state IN ('QUEUED','RUNNING','ANALYZED') "
+            "AND (j.state<>'ANALYZED' OR EXISTS (SELECT 1 FROM intents i WHERE i.job_id=j.job_id "
+            "AND i.state IN ('PENDING','UNKNOWN','BLOCKED','SENDING')))").fetchone()[0]
+        return max(0, self.limits.refresh_max_pending - pending)
 
-    def reopen_changed_jira_dependencies(self, candidates, compared) -> int:
-        """Atomically re-open still-current publications, never overwrite their prior basis."""
-        changed = [r for r in candidates if r["resource_id"] in compared
-                   and r["graph_basis"] != compared[r["resource_id"]]]
-        if not changed:
+    def _refresh_open(self, c, row, *, reason, event_id, now):
+        rid, generation = row["resource_id"], row["generation"] + 1
+        self._revoke(c, rid, generation, reason)
+        c.execute("UPDATE resources SET generation=?, updated_at=? WHERE resource_id=?", (generation, now, rid))
+        job_id = self._queue_job(c, rid, generation, row["version"], event_id, now)
+        c.execute("INSERT INTO checkpoints VALUES (?,?)", ("background_job:" + job_id, "1"))
+        self._history(c, rid, "generation_opened", generation=generation, event_id=event_id,
+                      version_digest=row["version"][:16], reason=reason)
+
+    def rebuild_analysis_basis(self, target, providers):
+        """Resume an installation-basis rebuild a page at a time across restarts."""
+        if not providers:
+            return 0
+        with self._tx() as c:
+            complete = c.execute("SELECT value FROM checkpoints WHERE name='analysis_basis'").fetchone()
+            if complete and complete[0] == target:
+                return 0
+            progress = c.execute("SELECT value FROM checkpoints WHERE name='analysis_rebuild_progress'").fetchone()
+            previous, cursor = json.loads(progress[0]) if progress else (None, "")
+            if previous != target:
+                cursor = ""
+            slots = min(self.limits.refresh_scan_limit, self._refresh_slots(c))
+            if slots <= 0:
+                return 0
+            query = ("SELECT r.resource_id, r.generation, r.version, EXISTS (SELECT 1 FROM jobs j "
+                     "WHERE j.resource_id=r.resource_id AND j.generation=r.generation "
+                     "AND j.state IN ('QUEUED','RUNNING')) AS active "
+                     "FROM resources r WHERE r.closed=0 AND r.version IS NOT NULL AND r.resource_id>? "
+                     "AND r.provider IN (" + ",".join("?" for _ in providers) + ") ORDER BY r.resource_id LIMIT ?")
+            rows = c.execute(query, (cursor, *sorted(providers), slots + 1)).fetchall()
+            now = self.clock()
+            changed = 0
+            for row in rows[:slots]:
+                if row["active"]:
+                    continue  # this job will already use the current analysis implementation
+                self._refresh_open(c, row, reason="analysis_basis_changed",
+                                   event_id=f"analysis_basis:{target[:16]}", now=now)
+                changed += 1
+            if len(rows) <= slots:
+                c.execute("INSERT OR REPLACE INTO checkpoints VALUES ('analysis_basis', ?)", (target,))
+                c.execute("DELETE FROM checkpoints WHERE name='analysis_rebuild_progress'")
+            else:
+                c.execute("INSERT OR REPLACE INTO checkpoints VALUES ('analysis_rebuild_progress', ?)",
+                          (canonical([target, rows[slots - 1]["resource_id"]]),))
+            return changed
+
+    def graph_refresh_candidates(self, providers):
+        """One keyset page of eligible publications; never compute an unbounded backlog."""
+        if not providers:
+            return "", []
+        with self._connect() as c:
+            row = c.execute("SELECT value FROM checkpoints WHERE name='graph_refresh_position'").fetchone()
+            cursor = row[0] if row else ""
+            slots = min(self.limits.refresh_scan_limit, self._refresh_slots(c))
+            if slots <= 0:
+                return cursor, []
+            sql = ("SELECT r.resource_id, r.provider, r.generation, r.version, r.snapshot, j.job_id, j.result, "
+                   "b.value AS graph_basis FROM resources r JOIN jobs j USING(resource_id) "
+                   "LEFT JOIN checkpoints b ON b.name=r.provider || '_graph_basis:' || j.job_id "
+                   "WHERE r.closed=0 AND r.comment_id IS NOT NULL AND r.published_generation=r.generation "
+                   "AND j.generation=r.generation AND j.state='DONE' "
+                   "AND json_extract(j.result, '$.status') NOT IN ('FAILED','SUPERSEDED') "
+                   "AND r.provider IN (" + ",".join("?" for _ in providers) + ") AND r.resource_id>? "
+                   "ORDER BY r.resource_id LIMIT ?")
+            rows = c.execute(sql, (*sorted(providers), cursor, slots)).fetchall()
+            if not rows and cursor:
+                rows = c.execute(sql, (*sorted(providers), "", slots)).fetchall()
+            return cursor, [dict(row) | {"snapshot": json.loads(row["snapshot"]), "result": json.loads(row["result"])}
+                            for row in rows]
+
+    def apply_graph_refresh_page(self, cursor, candidates, compared):
+        """Persist queue and cursor together; deferred candidates do not block the scan."""
+        if not candidates:
             return 0
         now = self.clock()
         reopened = 0
         with self._tx() as c:
-            for row in changed:
-                rid, basis = row["resource_id"], compared[row["resource_id"]]
+            position = c.execute("SELECT value FROM checkpoints WHERE name='graph_refresh_position'").fetchone()
+            if (position[0] if position else "") != cursor:
+                return 0
+            slots = self._refresh_slots(c)
+            if not slots:
+                return 0
+            for row in candidates[:slots]:
+                rid = row["resource_id"]
+                basis = compared.get(rid)
+                if basis is None or row["graph_basis"] == basis:
+                    continue
                 current = c.execute(
                     "SELECT 1 FROM resources r JOIN jobs j USING(resource_id) "
-                    "WHERE r.resource_id=? AND r.kind='jira' AND r.closed=0 AND r.version=? "
+                    "WHERE r.resource_id=? AND r.provider=? AND r.closed=0 AND r.version=? "
                     "AND r.generation=? AND r.published_generation=r.generation AND r.comment_id IS NOT NULL "
                     "AND j.job_id=? AND j.generation=r.generation AND j.state='DONE' "
                     "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.resource_id=r.resource_id "
                     "AND e.state='RECEIVED' AND e.event_kind<>'reconcile')",
-                    (rid, row["version"], row["generation"], row["job_id"])).fetchone()
+                    (rid, row["provider"], row["version"], row["generation"], row["job_id"])).fetchone()
                 if current is None:
                     continue
-                generation = row["generation"] + 1
-                reason = "jira_graph_basis_changed"
-                event_id = f"jira_graph:{basis[:16]}:{generation}"
-                self._revoke(c, rid, generation, reason)
-                c.execute("UPDATE resources SET generation=?, updated_at=? WHERE resource_id=?",
-                          (generation, now, rid))
-                job_id = self._queue_job(c, rid, generation, row["version"], event_id, now)
-                c.execute("INSERT INTO checkpoints VALUES (?,?)", ("background_job:" + job_id, "1"))
-                self._history(c, rid, "generation_opened", generation=generation, event_id=event_id,
-                              version_digest=row["version"][:16], reason=reason)
+                self._refresh_open(c, row, reason=f"{row['provider']}_graph_basis_changed",
+                                   event_id=f"graph_refresh:{basis[:16]}:{row['generation'] + 1}", now=now)
                 reopened += 1
+            c.execute("INSERT OR REPLACE INTO checkpoints VALUES ('graph_refresh_position', ?)",
+                      (candidates[min(slots, len(candidates)) - 1]["resource_id"],))
         return reopened
 
     def _queue_job(self, c, resource_id, generation, version, event_id, now) -> str:
@@ -372,6 +446,13 @@ class ServiceStore:
             if provider:
                 sql, args = sql + " WHERE provider=?", (provider,)
             return [self._dict(r) for r in c.execute(sql, args)]
+
+    def open_resource_ids(self, provider: str, *, after: str, limit: int) -> list[str]:
+        """Bounded seek for an independent provider recheck, without loading snapshots."""
+        with self._connect() as c:
+            rows = c.execute("SELECT resource_id FROM resources WHERE provider=? AND closed=0 AND resource_id>? "
+                             "ORDER BY resource_id LIMIT ?", (provider, after, limit))
+            return [row["resource_id"] for row in rows]
 
     # -- analysis jobs ----------------------------------------------------
 
@@ -480,7 +561,7 @@ class ServiceStore:
             and row["generation"] == job["generation"]
 
     def complete_job(self, job, *, state: str, result: dict | None, reason: str | None, intent: dict | None,
-                     jira_graph_basis: str | None = None):
+                     jira_graph_basis: str | None = None, github_graph_basis: str | None = None):
         """CAS: only the lease owner of the current generation stores a result and its intent."""
         now = self.clock()
         with self._tx() as c:
@@ -495,9 +576,10 @@ class ServiceStore:
             c.execute("UPDATE jobs SET state=?, result=?, reason=?, lease_owner=NULL, lease_expires=NULL, "
                       "updated_at=? WHERE job_id=?",
                       (state, canonical(result) if result is not None else None, reason, now, job["job_id"]))
-            if jira_graph_basis is not None:
-                c.execute("INSERT OR REPLACE INTO checkpoints VALUES (?,?)",
-                          ("jira_graph_basis:" + job["job_id"], jira_graph_basis))
+            for provider, basis in (("jira", jira_graph_basis), ("github", github_graph_basis)):
+                if basis is not None:
+                    c.execute("INSERT OR REPLACE INTO checkpoints VALUES (?,?)",
+                              (f"{provider}_graph_basis:" + job["job_id"], basis))
             self._history(c, job["resource_id"], "job_" + state.lower(), generation=job["generation"], reason=reason)
             if intent is None:
                 return None

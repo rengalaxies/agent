@@ -7,6 +7,7 @@ worker calls ``step()``; the webhook receiver only calls ``receive()``.
 
 from __future__ import annotations
 
+import json
 import uuid
 
 from agent_graph.contracts import GraphError
@@ -185,6 +186,10 @@ class Service:
                     revisions = mainline  # a Jira analysis reads the pinned branches
                 else:
                     prepared.attachments["mainline_revisions"] = mainline
+                    if connector.provider == "github" and hasattr(self.analyzer, "published_github_dependency_bases"):
+                        # Use the same consumer pins for the PR result and its main-line graph receipt.
+                        repo = prepared.subject["repository_id"]
+                        revisions = {**mainline, repo: revisions[repo]}
         except AuthError as exc:
             self.store.note("connection_unauthorized", failing, f"{failing}:{exc.status}")
             self.store.requeue_job(job, exc.code, count_attempt=False, delay=AUTH_RETRY_SECONDS)
@@ -264,9 +269,10 @@ class Service:
         intent = {"kind": "result", "result_digest": digest(result) if isinstance(result, dict) else None,
                   "body": canonical(doc), "body_digest": doc_digest(doc),
                   "marker": resource_marker(self.installation_id, job["resource_id"])}
-        basis = getattr(self.analyzer, "analyzed_jira_dependency_basis", None)
-        private = ({"jira_graph_basis": basis(request["request_id"])}
-                   if basis is not None and snapshot.kind == "jira" and view.compatible else {})
+        receipt_provider = connector.provider
+        basis = getattr(self.analyzer, f"analyzed_{receipt_provider}_dependency_basis", None)
+        private = ({f"{receipt_provider}_graph_basis": basis(request["request_id"])}
+                   if basis is not None and receipt_provider in ("jira", "github") and view.compatible else {})
         created = self.store.complete_job(job, state="ANALYZED", result=result if isinstance(result, dict) else None,
                                           reason=view.reason_code, intent=intent, **private)
         return "analyze:done" if created else "analyze:superseded"
@@ -278,50 +284,89 @@ class Service:
         recovered = self.store.recover()
         revived = self.store.revive()
         added = 0
+        github_versions = {}
         for provider, connector in sorted(self.connectors.items()):
             name = f"reconcile:{provider}"
             since = self.store.checkpoint(name)
             started = self.store.clock()
+            scan = getattr(type(connector), "reconcile_batch", None)
+            continuation_key = name + ":continuation"
+            saved = self.store.checkpoint(continuation_key) if scan is not None else None
+            progress = json.loads(saved) if saved else None
+            if progress is not None:
+                started = progress["started"]
+            continuation = None
             try:
-                candidates = connector.reconcile_candidates(float(since) if since else None)
+                if scan is not None:
+                    candidates, continuation = scan(connector, progress["cursor"] if progress else None)
+                else:
+                    candidates = connector.reconcile_candidates(float(since) if since else None)
             except ConnectorError as exc:
                 self.store.note("reconcile_failed", provider, f"{provider}:{exc.code}")
+                if progress is not None and (exc.status == 400 or exc.detail == "reconcile_listing_incomplete"):
+                    # Jira can invalidate an opaque cursor. Resume on transient
+                    # transport errors, restart the scoped scan on bad cursors.
+                    self.store.checkpoint(continuation_key, "")
                 continue
             self.store.clear_notice("reconcile_failed", provider)
             seen = set()
             for rid, version in candidates:
+                if provider == "github":
+                    github_versions[rid] = version
                 seen.add(rid)
                 resource = self.store.resource(rid)
                 if resource is None or resource["version"] != version or resource["closed"]:
                     added += self._synthetic(provider, rid, f"reconcile:{rid}:{version}:{resource['generation'] if resource else 0}:"
                                              f"{resource['closed'] if resource else 0}")
-            # Known resources outside a windowed listing still need a fetch:
-            # deleted/moved Jira issues cannot appear in a recent-updates search.
-            for resource in self.store.resources(provider):
-                if not resource["closed"] and resource["resource_id"] not in seen:
-                    added += self._synthetic(provider, resource["resource_id"],
-                                             f"reconcile:{resource['resource_id']}:absent:{int(started)}")
+            if scan is not None:
+                # A partial search says nothing about absence. Separately
+                # rotate bounded individual fetches of known issues, even
+                # during a long search. The fetch alone can close a resource.
+                sweep_key = name + ":known_after"
+                after = self.store.checkpoint(sweep_key) or ""
+                page = self.store.open_resource_ids(provider, after=after, limit=101)
+                known = page[:100]
+                for rid in known:
+                    if rid not in seen:
+                        added += self._synthetic(provider, rid, f"reconcile:{rid}:absent:{started}")
+                self.store.checkpoint(sweep_key, known[-1] if len(page) > len(known) else "")
+            else:
+                for resource in self.store.resources(provider):
+                    rid = resource["resource_id"]
+                    if not resource["closed"] and rid not in seen:
+                        added += self._synthetic(provider, rid, f"reconcile:{rid}:absent:{int(started)}")
+            if continuation is not None:
+                self.store.checkpoint(continuation_key, canonical({"started": started, "cursor": continuation}))
+                continue
             self.store.checkpoint(name, str(started))
+            if saved:
+                self.store.checkpoint(continuation_key, "")
         graph = self.reconcile_graph()
         basis_rebuild = self.reanalyse_on_new_basis(graph)
         return {"recovered": recovered, "revived": revived, "enqueued": added, "graph": graph,
-                "reanalysed": basis_rebuild, "graph_reanalysed": self.reanalyse_changed_jira_dependencies(graph)}
+                "reanalysed": basis_rebuild,
+                "graph_reanalysed": self.reanalyse_changed_dependencies(graph, github_versions)}
 
-    def reanalyse_changed_jira_dependencies(self, graph) -> int:
-        compare = getattr(self.analyzer, "published_jira_dependency_bases", None)
-        jira = self.connectors.get("jira")
-        if compare is None or jira is None or not getattr(jira, "analysis_ready", True):
-            return 0
+    def reanalyse_changed_dependencies(self, graph, github_versions) -> int:
         if not graph or not any(r.get("source") == "code" and r.get("status") == "OK" for r in graph):
             return 0
-        candidates = self.store.jira_graph_refresh_candidates()
-        try:
-            current_bases = compare(candidates)
-        except GraphError as exc:
-            self.store.note("jira_graph_refresh_failed", None, exc.code)
-            return 0
-        self.store.clear_notice("jira_graph_refresh_failed", None)
-        return self.store.reopen_changed_jira_dependencies(candidates, current_bases)
+        compare = {p: getattr(self.analyzer, f"published_{p}_dependency_bases")
+                   for p in ("github", "jira") if p in self.connectors
+                   and getattr(self.connectors[p], "analysis_ready", True)
+                   and hasattr(self.analyzer, f"published_{p}_dependency_bases")
+                   and (p != "github" or github_versions)}
+        cursor, candidates = self.store.graph_refresh_candidates(set(compare))
+        compared = {}
+        for provider, projection in compare.items():
+            scoped = [c for c in candidates if c["provider"] == provider and (
+                provider == "jira" or github_versions.get(c["resource_id"]) == c["version"])]
+            try:
+                compared.update(projection(scoped))
+            except GraphError as exc:
+                self.store.note(f"{provider}_graph_refresh_failed", None, exc.code)
+            else:
+                self.store.clear_notice(f"{provider}_graph_refresh_failed", None)
+        return self.store.apply_graph_refresh_page(cursor, candidates, compared)
 
     def reanalyse_on_new_basis(self, graph) -> int:
         """A new analysis basis (extractor profile, constitution, view) re-analyses open resources.
@@ -340,11 +385,9 @@ class Service:
         if getattr(self.analyzer, "reconcile_graph", None) is not None and "github" in self.connectors and (
                 graph is None or any(r.get("error") or r.get("status") == "UNAVAILABLE" for r in graph)):
             return 0
-        reopened = self.store.reopen_open_resources(reason="analysis_basis_changed",
-                                                    event_id=f"analysis_basis:{current[:16]}",
-                                                    providers=set(self.connectors))
-        self.store.checkpoint("analysis_basis", current)
-        return reopened
+        eligible = {provider for provider, connector in self.connectors.items()
+                    if getattr(connector, "analysis_ready", True)}
+        return self.store.rebuild_analysis_basis(current, eligible)
 
     def reconcile_graph(self):
         """Periodic graph reconciliation: code at the default branches, runtime windows, ownership."""

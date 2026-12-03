@@ -26,11 +26,11 @@ import threading
 import time
 
 from agent_graph.contracts import GraphError, Policy
-from agent_graph.output_contracts import dump_document, parse_document
+from agent_graph.output_contracts import AnalysisResult, ContractError, dump_document, entity_id, parse_document
 
 from .analysis import AnalysisUnavailable, jira_text_fields
 from .envelope import digest
-from .intent import match_intent
+from .intent import Intent, match_intent
 from .jira_impact import jira_result
 from agent_graph.model_result import append_model_hypotheses
 from .qualification import check
@@ -86,6 +86,47 @@ def jira_dependency_digest(intent, impacts, requirements):
                       if (r["operation_id"], r["consumer"]) in pertinent_rules)
     return digest(["jira_dependencies_v1", intent.reason, intent.confidence, sorted(intent.services),
                    targets, selected])
+
+
+def github_pr_scope(result, snapshot):
+    """Only published deltas with an exact, pinned GitHub base/head receipt."""
+    repository = snapshot.get("repository_id")
+    if snapshot.get("provider") != "github" or not repository or not result.get("deltas"):
+        return []
+    try:
+        parsed = parse_document(result)
+    except ContractError:
+        return []
+    if not isinstance(parsed, AnalysisResult) or parsed.trigger_kind != "pr":
+        return []
+    if any(row.mode != "GIT_COMMIT" or not row.tree for row in parsed.snapshots):
+        return []
+    pins = {(row.role, row.commit) for row in parsed.snapshots if row.repository == repository}
+    if not {("base", snapshot.get("base_sha")), ("head", snapshot.get("head_sha"))} <= pins:
+        return []
+    return sorted({entity_id(delta.operation.model_dump(mode="json")) for delta in parsed.deltas})
+
+
+def github_pr_dependency_digest(query, result, operations, requirements, impact_cache):
+    impacts = []
+    for operation in operations:
+        if operation not in impact_cache:
+            try:
+                impact_cache[operation] = query.impact(operation, depth=1, limit=50)
+            except GraphError as exc:
+                if exc.code != "not_found":
+                    raise
+                impact_cache[operation] = None  # relevant if a scoped operation later becomes visible
+        if impact_cache[operation] is not None:
+            impacts.append(impact_cache[operation])
+    owners = {}
+    for finding in result["findings"]:
+        consumer = finding["consumer"]["service"]
+        if consumer not in owners:
+            owner = query.owner(consumer)
+            owners[consumer] = [owner["status"], owner.get("source"), sorted(t["team"] for t in owner["teams"])]
+    projection = jira_dependency_digest(Intent(operations, "pr_dependencies", "explicit"), impacts, requirements)
+    return digest(["github_pr_dependencies_v1", operations, projection, owners])
 
 
 class CoreAnalyzer:
@@ -199,6 +240,26 @@ class CoreAnalyzer:
                 intent, [impact_cache[op] for op in intent.operation_ids], context["graph"]["requirements"])
         return result
 
+    def published_github_dependency_bases(self, candidates):
+        context_id = getattr(self._local, "reconciled_context", None)
+        if not context_id or not candidates:
+            return {}
+        context = self.graph.context(context_id)
+        query = self.query()
+        impact_cache = {}
+        compared = {}
+        for candidate in candidates:
+            result = candidate["result"]
+            operations = github_pr_scope(result, candidate["snapshot"])
+            if operations:
+                compared[candidate["resource_id"]] = github_pr_dependency_digest(
+                    query, result, operations, context["graph"]["requirements"], impact_cache)
+        return compared
+
+    def analyzed_github_dependency_basis(self, request_id):
+        receipt = getattr(self._local, "github_basis", None)
+        return receipt[1] if receipt is not None and receipt[0] == request_id else None
+
     def analyzed_jira_dependency_basis(self, request_id):
         """Private receipt for the exact graph used by this successful Jira analysis."""
         receipt = getattr(self._local, "jira_basis", None)
@@ -257,6 +318,7 @@ class CoreAnalyzer:
         from agent_graph.results import change_result, failed_result
 
         self._local.jira_basis = None
+        self._local.github_basis = None
         req = parse_document(request)
         meta = dict(code_version=self.code_version, constitution_version=self.constitution_version,
                     correlation_id=req.request_id)
@@ -266,8 +328,8 @@ class CoreAnalyzer:
         graph, _, maintainer = self._parts()
         try:
             if req.pr is not None:
-                if attachments.get("mainline_revisions"):
-                    maintainer.on_code_event(attachments["mainline_revisions"], trigger="pr_event")
+                mainline = attachments.get("mainline_revisions")
+                synced = maintainer.on_code_event(mainline, trigger="pr_event") if mainline else None
                 base = graph.prepare_context(revisions={**revisions, req.pr.repository: req.pr.base_sha})
                 if cancelled():
                     return dump_document(failed_result(req, "newer_head", superseded_by="newer-generation", **meta))
@@ -278,6 +340,24 @@ class CoreAnalyzer:
                                        investigation=investigation, started_at=started, finished_at=_now(),
                                        seconds={"analysis": time.monotonic() - clock}, **meta)
                 result = parse_document(add_runtime_candidates(dump_document(result), query))
+                if req.pr.provider == "github" and synced and synced["status"] == "OK" and all(
+                    mainline.get(repo) == sha for repo, sha in revisions.items() if repo != req.pr.repository
+                ) and result.status not in ("FAILED", "SUPERSEDED"):
+                    document = dump_document(result)
+                    pins = {r["repository"]: r["commit"] for r in document["snapshots"]
+                            if r["role"] == "consumer" and r["mode"] == "GIT_COMMIT" and r["tree"]}
+                    scope = github_pr_scope(document, dict(
+                        provider="github", repository_id=req.pr.repository,
+                        base_sha=req.pr.base_sha, head_sha=req.pr.head_sha))
+                    if scope and pins == {repo: sha for repo, sha in revisions.items() if repo != req.pr.repository}:
+                        try:
+                            context = graph.context(synced["context_id"])
+                            basis = github_pr_dependency_digest(query, document, scope, context["graph"]["requirements"], {})
+                        except GraphError:
+                            # Optional refresh metadata cannot invalidate an already proven PR result.
+                            pass
+                        else:
+                            self._local.github_basis = (req.request_id, basis)
             else:
                 synced = maintainer.on_code_event(revisions, trigger="jira_event")
                 context = graph.context(synced["context_id"])

@@ -77,12 +77,16 @@ def add_runtime_candidates(document: dict, query) -> dict:
     relationship_ids = {r["id"] for r in document["relationships"]}
     affected = {a["service"]["service"]: a for a in document["affected"]}
     added, sources = {}, {}
+    truncated = False
     for delta in document["deltas"]:
         target = delta["operation"]
         op_id = ops.get((target["service"], target["method"], target["route"]))
         if op_id is None:
             continue  # an operation the PR adds, or one this grant cannot see
         impact = query.impact(op_id, depth=1, limit=50)
+        if impact.get("truncated"):
+            _unknown(document, "impact_scope_truncated", op_id)
+            truncated = True
         owners = {a["service"]["service"]: a["owner"] for a in impact["affected"]}
         records = {e["id"]: e for e in impact["evidence"]}
         route = f"{target['method']} {target['route']}"
@@ -138,7 +142,7 @@ def add_runtime_candidates(document: dict, query) -> dict:
                 sources[(s["source_kind"], s["source_id"])] = {k: s[k] for k in ("source_kind", "source_id",
                                                                                   "freshness")}
     if not added:
-        return document
+        return _mark_truncated(document) if truncated else document
     document["affected"] = [affected[k] for k in sorted(affected)]
     known = {(s["source_kind"], s["source_id"]) for s in document["source_freshness"]}
     document["source_freshness"] += [v for k, v in sorted(sources.items()) if k not in known]
@@ -152,4 +156,11 @@ def add_runtime_candidates(document: dict, query) -> dict:
     else:
         document["summary"] = (document["summary"] + f" {count} more service(s) call a changed operation according "
                                "to runtime sources only; these are hypotheses.")[:4000]
+    return _mark_truncated(document) if truncated else dump_document(parse_document(document))
+
+
+def _mark_truncated(document):
+    document.update(status="PARTIAL", reason_code="coverage_gaps")
+    document["summary"] = ("Impact path limit reached. Additional runtime consumers may be missing. "
+                           + document["summary"])[:4000]
     return dump_document(parse_document(document))

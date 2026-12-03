@@ -13,10 +13,12 @@ installer inside that venv. Inside the venv it only hands over to the CLI.
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -121,9 +123,51 @@ def stage(source: Path, releases: Path, release, layout) -> Path:
     return final
 
 
+class StageError(Exception):
+    """Safe diagnostics for standalone staging; never include host paths."""
+
+def stage_kaiten(prefix, expected_commit, expected_manifest, *, release, layout):
+    if not release.SHA.fullmatch(expected_commit) or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest):
+        raise StageError("invalid_release_pin")
+    manifest, actual_manifest = release.verify_tree(HERE)
+    if (manifest["code"]["commit"], actual_manifest) != (expected_commit, expected_manifest):
+        raise StageError("installed_release_pin_mismatch")
+    prefix = prefix.resolve(strict=True)
+    st = prefix.stat()
+    if (not prefix.is_dir() or prefix == Path("/") or st.st_uid != os.geteuid() or st.st_mode & 0o077
+            or HERE.is_relative_to(prefix) or prefix.is_relative_to(HERE)):
+        raise StageError("private_staging_prefix_required")
+    return stage(HERE, layout.Layout.at(prefix).releases, release, layout)
+
+
+def _standalone_stage(argv, *, release, layout):
+    parser = argparse.ArgumentParser(prog="box stage-kaiten", description="Stage verified release and venv only")
+    parser.add_argument("--prefix", type=Path, required=True)
+    parser.add_argument("--expected-commit", required=True)
+    parser.add_argument("--expected-manifest-sha256", required=True)
+    args = parser.parse_args(argv)
+    try:
+        if not sys.platform.startswith("linux") or os.geteuid() == 0:
+            raise StageError("linux_unprivileged_staging_required")
+        final = stage_kaiten(args.prefix, args.expected_commit, args.expected_manifest_sha256,
+                             release=release, layout=layout)
+        print(json.dumps({"status": "STAGED_ONLY", "release": str(final), "commit": args.expected_commit,
+                          "manifest_sha256": args.expected_manifest_sha256, "service_started": False}))
+        return 0
+    except StageError as exc:
+        print(json.dumps({"status": "REFUSED", "reason": str(exc)}), file=sys.stderr)
+    except release.ReleaseError as exc:
+        print(json.dumps({"status": "REFUSED", "reason": exc.code}), file=sys.stderr)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print(json.dumps({"status": "REFUSED", "reason": "local_staging_failed"}), file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     layout = _module("layout", HERE)
+    if argv[:1] == ["stage-kaiten"]:
+        return _standalone_stage(argv[1:], release=_module("release", HERE), layout=layout)
     if layout.running_in(HERE):
         sys.path[:0] = [str(HERE / "app" / "src"), str(HERE / "app")]
         from tools.agent_service.box.cli import main as cli
@@ -132,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     release = _module("release", HERE)
     if argv[:1] in (["-h"], ["--help"], []):
         print(__doc__)
-        print("Команды: plan, install, update, status, doctor, backup, backups, restore, rollback, sync-mirrors")
+        print("Команды: plan, install, update, status, doctor, backup, backups, restore, rollback, sync-mirrors, stage-kaiten")
         return 0
     where = layout.Layout.at(_prefix(argv))
     if where.system and not layout.is_root():

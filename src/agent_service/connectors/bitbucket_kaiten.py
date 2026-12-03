@@ -42,6 +42,7 @@ class BitbucketKaitenConnector:
 
 class BitbucketKaitenBackend:
     requires_publication_intent = True
+    strict_create_readback = True
     def __init__(self, bitbucket, kaiten):
         self.bitbucket, self.kaiten, self.store = bitbucket, kaiten, None
 

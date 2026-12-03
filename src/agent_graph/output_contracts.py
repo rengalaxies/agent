@@ -19,7 +19,8 @@ from .contracts import GraphError, Strict, digest
 SCHEMA_ID = "agent-graph-output"
 SCHEMA_MAJOR = 2
 # 2.1 (batch 3): runtime freshness/unknown/gap codes and Claim.subject. Additive only.
-SCHEMA_MINOR = 2
+# 2.3 adds explicit coverage limits and unavailable code scopes.
+SCHEMA_MINOR = 3
 SCHEMA_VERSION = f"{SCHEMA_MAJOR}.{SCHEMA_MINOR}"
 
 Timestamp = Annotated[str, Field(
@@ -77,7 +78,8 @@ UnknownCode = Literal[
     "requirement_unknown", "owner_unknown", "owner_conflict", "jira_without_diff",
     "unclassified_change", "helper_semantics_unknown", "runtime_not_observed",
     "runtime_window_gap", "result_set_size_unknown", "model_hypothesis_unverified",
-    "runtime_not_instrumented", "runtime_route_not_recorded", "runtime_route_conflict"]
+    "runtime_not_instrumented", "runtime_route_not_recorded", "runtime_route_conflict",
+    "impact_scope_truncated", "code_scope_unavailable"]
 FreshnessReason = Literal[
     "basis_changed", "age_exceeded", "partial_coverage", "current_corpus_unavailable",
     "proposal_basis_differs", "source_unavailable", "no_traffic_in_window", "sampled_source",

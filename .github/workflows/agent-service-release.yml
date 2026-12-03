@@ -28,6 +28,7 @@ jobs:
       name: ${{ steps.build.outputs.NAME }}
       tag: ${{ steps.build.outputs.TAG }}
       sha: ${{ steps.build.outputs.SHA }}
+      qualification_sha: ${{ steps.receipt.outputs.sha }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -58,14 +59,21 @@ jobs:
           SHA=$(sha256sum "dist/A/$ARCHIVE" | cut -d' ' -f1)
           { echo "ARCHIVE=$ARCHIVE"; echo "NAME=$NAME"; echo "TAG=$TAG"; echo "SHA=$SHA"; } >> "$GITHUB_OUTPUT"
       - name: Smoke the built archive on loopback
+        id: receipt
         env:
           ARCHIVE: ${{ steps.build.outputs.ARCHIVE }}
+          NAME: ${{ steps.build.outputs.NAME }}
+          SHA: ${{ steps.build.outputs.SHA }}
         run: |
-          bash tools/agent_service/box/qualify_archive.sh "dist/A/$ARCHIVE" "$EXPECTED" "$RUNNER_TEMP/qualification.json"
+          bash tools/agent_service/box/qualify_archive.sh "dist/A/$ARCHIVE" "$EXPECTED" "dist/A/qualification.json"
+          python tools/agent_service/box/qualification_receipt.py "dist/A/qualification.json" \
+            "dist/A/$ARCHIVE" "dist/A/$NAME.manifest.json" "$EXPECTED" "$SHA"
+          sha=$(sha256sum "dist/A/qualification.json" | cut -d' ' -f1)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
           {
             echo "## Unpublished archive smoke (local fixtures only)"
             echo '```json'
-            cat "$RUNNER_TEMP/qualification.json"
+            cat "dist/A/qualification.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Pass qualified bytes to publication
@@ -78,6 +86,7 @@ jobs:
             dist/A/*.tar.gz
             dist/A/*.manifest.json
             dist/A/*.sha256
+            dist/A/qualification.json
 
   release:
     needs: qualify
@@ -93,6 +102,7 @@ jobs:
       NAME: ${{ needs.qualify.outputs.name }}
       TAG: ${{ needs.qualify.outputs.tag }}
       SHA: ${{ needs.qualify.outputs.sha }}
+      QUALIFICATION_SHA: ${{ needs.qualify.outputs.qualification_sha }}
     outputs:
       url: ${{ steps.published.outputs.url }}
       sha: ${{ steps.published.outputs.sha }}
@@ -125,6 +135,10 @@ jobs:
           printf '%s  %s\n' "$SHA" "$ARCHIVE" | cmp - "dist/A/$ARCHIVE.sha256"
           python -m tarfile --filter data -e "dist/A/$ARCHIVE" "$RUNNER_TEMP/qualified"
           cmp "dist/A/$NAME.manifest.json" "$RUNNER_TEMP/qualified/$NAME/manifest.json"
+          [[ "$QUALIFICATION_SHA" =~ ^[0-9a-f]{64}$ ]]
+          echo "$QUALIFICATION_SHA  dist/A/qualification.json" | sha256sum -c -
+          python tools/agent_service/box/qualification_receipt.py "dist/A/qualification.json" \
+            "dist/A/$ARCHIVE" "dist/A/$NAME.manifest.json" "$EXPECTED" "$SHA"
       - name: Publish (refuses an existing tag)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -134,7 +148,7 @@ jobs:
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$EXPECTED" --title "$NAME" \
             --notes "Pinned agent-service release of main $EXPECTED. Archive sha256 $SHA. Identity is the archive sha256 plus the commit in manifest.json, not the tag." \
-            "dist/A/$ARCHIVE" "dist/A/$NAME.manifest.json" "dist/A/$ARCHIVE.sha256"
+            "dist/A/$ARCHIVE" "dist/A/$NAME.manifest.json" "dist/A/$ARCHIVE.sha256" "dist/A/qualification.json"
       - name: Download the published asset and verify it
         id: published
         run: |
@@ -143,6 +157,9 @@ jobs:
           curl --fail --silent --show-error --location --proto '=https' --retry 5 --retry-all-errors --max-time 300 \
             -o "$RUNNER_TEMP/check/$ARCHIVE" "$URL"
           echo "$SHA  $RUNNER_TEMP/check/$ARCHIVE" | sha256sum -c -
+          curl --fail --silent --show-error --location --proto '=https' --retry 5 --retry-all-errors --max-time 300 \
+            -o "$RUNNER_TEMP/check/qualification.json" "${URL%/*}/qualification.json"
+          echo "$QUALIFICATION_SHA  $RUNNER_TEMP/check/qualification.json" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/check/$ARCHIVE" -C "$RUNNER_TEMP/check"
           python tools/agent_service/box/release.py verify "$RUNNER_TEMP/check/$NAME" | tee verify.json
           python -c "import json,sys; v=json.load(open('verify.json')); sys.exit(0 if v['status']=='VERIFIED' and v['commit']==sys.argv[1] else 1)" "$EXPECTED"

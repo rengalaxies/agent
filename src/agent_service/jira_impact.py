@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from agent_graph import PROFILE
 from agent_graph.model_result import model_use
 from agent_graph.output_contracts import SCHEMA_VERSION, parse_document
+from agent_graph.results import unavailable_code_scope
 
 from .envelope import digest
 
@@ -47,9 +48,14 @@ def jira_result(request, query, impacts: list[dict], *, context: dict, intent, c
     claims, checks, unknowns = [], [], [{"code": "jira_without_diff", "subject": None}]
     affected, paths, relationships, evidence = {}, [], {}, {}
     requirements = context["graph"].get("requirements", [])
+    unavailable = unavailable_code_scope(context["graph"].get("gaps", []))
+    for repo in unavailable:
+        _unknown(unknowns, "code_scope_unavailable", repo)
     for impact in impacts:
         op = impact["target"]["entity"]
         route = f"{op['method']} {op['route']}"
+        if impact.get("truncated"):
+            _unknown(unknowns, "impact_scope_truncated", impact["target"]["id"])
         for item in impact["unknowns"]:
             _unknown(unknowns, item["code"], item["subject"])
         for record in impact["evidence"]:
@@ -120,9 +126,15 @@ def jira_result(request, query, impacts: list[dict], *, context: dict, intent, c
         status, reason = "ABSTAINED", "intent_unclear"
         summary = (f"The task names {named} but no change of its API or operations; no consumer impact is "
                    "claimed before a diff.")
+    elif unavailable:
+        status, reason = "PARTIAL", "coverage_gaps"
+        summary = "Code coverage is incomplete because a configured source was unavailable. Findings may be incomplete."
     elif not impacts:
         status, reason = "ABSTAINED", "intent_unclear"
         summary = f"The task does not name an operation found in the graph ({intent.reason})."
+    elif any(u["code"] == "impact_scope_truncated" for u in unknowns):
+        status, reason = "PARTIAL", "coverage_gaps"
+        summary = "Impact path limit reached. These paths have evidence; additional consumers may be missing."
     elif not affected:
         status, reason = "ABSTAINED", "no_consumer_found_within_profile"
         _unknown(unknowns, "runtime_not_observed")

@@ -17,6 +17,15 @@ from .output_contracts import (SCHEMA_VERSION, AnalysisRequest, AnalysisResult, 
                                dump_document, parse_document)
 
 RISKS = {"POSSIBLE_TRUNCATION", "OPERATION_REMOVED"}
+CODE_COVERAGE_GAPS = {"commit_unavailable", "source_unavailable", "directory_unreadable", "object_unavailable",
+                      "source_unreadable"}
+
+
+def unavailable_code_scope(gaps):
+    """Configured scopes that could not be read; never equate this with absence."""
+    return sorted({gap["repository"] for gap in gaps
+                   if gap["code"] in CODE_COVERAGE_GAPS and gap.get("repository")})
+
 
 
 def _now():
@@ -113,7 +122,7 @@ class _Builder:
         return result
 
     def source_freshness(self, snaps, gaps):
-        unavailable = {g.get("repository") for g in gaps if g["code"] == "commit_unavailable"}
+        unavailable = set(unavailable_code_scope(gaps))
         return [dict(source_kind="git", source_id=s["repository"], freshness=dict(
             status="UNKNOWN" if s["repository"] in unavailable else "CURRENT", checked_at=self.checked_at,
             reasons=["source_unavailable"] if s["repository"] in unavailable else
@@ -225,7 +234,12 @@ def change_result(graph, request: AnalysisRequest, analysis: dict, *, code_versi
         if not b.owner(dep["consumer"])["teams"]:
             unknowns.append(("owner_unknown", dep["consumer"]))
     classified = [f for f in findings if f["code"] != "UNCLASSIFIED_CHANGE_RECHECK"]
-    if findings and classified:
+    unavailable = unavailable_code_scope(analysis["gaps"] + base["graph"]["gaps"])
+    if unavailable:
+        status, reason = "PARTIAL", "coverage_gaps"
+        unknowns.extend(("code_scope_unavailable", repo) for repo in unavailable)
+        summary = "Code coverage is incomplete because a configured source was unavailable. Findings may be incomplete."
+    elif findings and classified:
         status, reason = "USEFUL", "impact_found_within_profile"
         summary = (f"{len({f['consumer']['service'] for f in findings})} consumer(s) of the changed operation(s); "
                    f"{sum(f['code'] in RISKS for f in findings)} with a classified risk. Static profile; tests not executed.")

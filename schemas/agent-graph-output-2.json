@@ -171,7 +171,7 @@
           "type": "string"
         },
         "schema_version": {
-          "default": "2.2",
+          "default": "2.3",
           "pattern": "^(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})$",
           "title": "Schema Version",
           "type": "string"
@@ -420,7 +420,7 @@
           "type": "string"
         },
         "schema_version": {
-          "default": "2.2",
+          "default": "2.3",
           "pattern": "^(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})$",
           "title": "Schema Version",
           "type": "string"
@@ -670,7 +670,9 @@
               "model_hypothesis_unverified",
               "runtime_not_instrumented",
               "runtime_route_not_recorded",
-              "runtime_route_conflict"
+              "runtime_route_conflict",
+              "impact_scope_truncated",
+              "code_scope_unavailable"
             ],
             "type": "string"
           },
@@ -1541,7 +1543,9 @@
               "model_hypothesis_unverified",
               "runtime_not_instrumented",
               "runtime_route_not_recorded",
-              "runtime_route_conflict"
+              "runtime_route_conflict",
+              "impact_scope_truncated",
+              "code_scope_unavailable"
             ],
             "type": "string"
           },
@@ -2285,7 +2289,9 @@
             "model_hypothesis_unverified",
             "runtime_not_instrumented",
             "runtime_route_not_recorded",
-            "runtime_route_conflict"
+            "runtime_route_conflict",
+            "impact_scope_truncated",
+            "code_scope_unavailable"
           ],
           "title": "Code",
           "type": "string"
@@ -2329,5 +2335,5 @@
       "$ref": "#/$defs/AnalysisResult"
     }
   ],
-  "title": "agent-graph-output 2.2"
+  "title": "agent-graph-output 2.3"
 }

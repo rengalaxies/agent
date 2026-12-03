@@ -144,3 +144,56 @@ Git-зеркала (box клонирует их заново), `secrets.env` (х
 [`kaiten-service.example.yaml`](kaiten-service.example.yaml) is a standalone service configuration, not an extension to `box.yaml`. It starts in `dry_run`; that selection does not publish comments. Supply your own named credentials, exact Bitbucket workspace and repository UUIDs, explicit PR-to-card bindings, and a board-scoped Kaiten bot and card binding. Provision a Git graph policy for the same installation and environment; the set of graph repository IDs must exactly match the configured Bitbucket repositories, with each root pointing at its local Git mirror. The model is off unless explicitly configured and qualified.
 
 Use a separate config, listener, state path and graph directory for Jira and Kaiten. Do not add Jira or GitHub configuration to the Kaiten delivery instance. Box's managed configuration remains the GitHub/Jira profile. The release gate uses its installed Python and verified launcher with the separate tracker profiles; a stand-level pass is not authorization to switch `publication` to `live` or to change the installed production pin.
+
+#### Installed operator preflight and foreground launch (Linux)
+
+The standalone operator helper lives in the same verified release and its installed venv. It
+does not create a service account or systemd unit, install a release, clone mirrors, contact
+trackers during preflight, or change Box's release pin. Stage the verified archive without
+running the GitHub/Jira Box installer, or use an existing verified installation. Run the
+helper under a dedicated non-root service account; configure your own supervisor, backups,
+stop/restart policy and HTTPS/networking if needed. Its HTTP listener is loopback-only.
+
+1. Make a dedicated private directory such as `/var/lib/agent-service/kaiten` (owned by the
+   service user, mode 0700). For that directory the config must use exactly
+   `queue/service.sqlite`, `graph`, and `dry-run` for the database, graph and simulated output,
+   respectively. Keep local Git mirrors outside this directory. Point each policy repository
+   at its mirror, set `snapshot: git`, and put a full commit SHA reachable from the repository's
+   allowed refs in `revision`. The policy must match the service's installation, environment
+   and exact configured repository IDs. Use the release's bundled constitution with no model,
+   external runtime sources or ownership feed in this profile. The helper validates locally;
+   it cannot tell whether Bitbucket includes all current branches or whether a tracker token
+   actually has the right permissions.
+2. Supply secrets by the configured `IMPACTMAP_` environment variable names through your supervisor's
+   secret store. Keep `publication: dry_run` first. Dry-run reads the configured providers but
+   writes simulated results locally, not comments. Get the expected commit and manifest SHA-256
+   from independently verified archive evidence, not from the installed directory being checked.
+   As the service user, create a separate empty private staging prefix (0700) and run:
+
+   ```sh
+   python3 -I -B "$EXTRACTED/box" stage-kaiten --prefix "$STAGING_PREFIX" \
+     --expected-commit "$RELEASE_COMMIT" --expected-manifest-sha256 "$MANIFEST_SHA256"
+   ```
+
+   Use the release path printed by `STAGED_ONLY` for `$RELEASE`. Staging verifies the full
+   archive manifest and installs its hash-locked wheels offline without starting anything.
+
+   ```sh
+   "$RELEASE/venv/bin/python" -I -B "$RELEASE/app/tools/agent_service/box/kaiten_profile.py" check \
+     --config /etc/agent-service/kaiten.yaml --profile-root /var/lib/agent-service/kaiten \
+     --expected-commit "$RELEASE_COMMIT" --expected-manifest-sha256 "$MANIFEST_SHA256" --port 8092
+   ```
+
+3. After `LOCAL_PREFLIGHT_PASS`, run the same command with `start` replacing `check`.
+   The supervisor should own the foreground process. The helper holds a single-process lock,
+   writes the validated policy/config privately, launches the installed release, and writes
+   its identity to `run/loaded.json`. Compare the PID, commit, and manifest hash and check
+   `http://127.0.0.1:8092/readyz`; readiness is worker startup/progress, not proof of upstream
+   accessibility, current result freshness or real comment delivery. Inspect the queue/sink and
+   check the bound card separately before planning any live use.
+4. Live publication needs both `publication: live` and `--allow-live`, separately authorized
+   tracker scope, and a different empty state directory with its own configured paths. The
+   helper refuses to promote dry-run state or silently adopt unmarked state. Existing
+   manually managed state requires a separately reviewed migration. `--fixture` is for
+   test-only HTTP loopback with **both** providers pointed at synthetic local stands; do not
+   use it with real trackers. Shutdown, backups, and rollback remain operator-managed.

@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import hmac
+import sqlite3
 
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from .connectors.base import MAX_WEBHOOK_BYTES
+from .queue_diagnostics import queue_report
 
 
 def create_app(service, *, status_token: str | None = None,
-               worker_ready: Callable[[], bool] | None = None) -> FastAPI:
+               worker_ready: Callable[[], bool] | None = None,
+               worker_status: Callable[[], dict] | None = None,
+               reconcile_seconds: float | None = None) -> FastAPI:
     app = FastAPI(title="agent-service", docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.post("/webhooks/{provider}")
@@ -42,13 +46,27 @@ def create_app(service, *, status_token: str | None = None,
 
     def authorized(request: Request) -> bool:
         supplied = request.headers.get("authorization", "")
-        return bool(status_token) and hmac.compare_digest(supplied, f"Bearer {status_token}")
+        return bool(status_token) and hmac.compare_digest(supplied.encode(), f"Bearer {status_token}".encode())
 
     @app.get("/status")
     async def status(request: Request):
         if not authorized(request):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         return await run_in_threadpool(service.store.status)
+
+    @app.get("/status/queue")
+    async def status_queue(request: Request):
+        headers = {"Cache-Control": "no-store"}
+        if not authorized(request):
+            return JSONResponse({"error": "unauthorized"}, status_code=401, headers=headers)
+        try:
+            report = await run_in_threadpool(
+                queue_report, service.store, providers=service.connectors,
+                reconcile_seconds=reconcile_seconds, worker=worker_status() if worker_status else None,
+            )
+        except sqlite3.Error:
+            return JSONResponse({"error": "queue_diagnostics_unavailable"}, status_code=503, headers=headers)
+        return JSONResponse(report, headers=headers)
 
     @app.get("/graph")
     async def graph(request: Request):

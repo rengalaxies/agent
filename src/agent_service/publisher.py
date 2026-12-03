@@ -14,9 +14,9 @@ import json
 from pathlib import Path
 
 from .analysis import ResultView
-from .connectors.base import Comment, marker_line
+from .connectors.base import Comment, ResourceNotAllowed, marker_line
 from .envelope import EventEnvelope, canonical, digest
-from .http import AuthError, ClientError, NotFound, RateLimited, ServerError, TransportError
+from .http import AuthError, ClientError, ConnectorError, NotFound, ProviderResponseError, RateLimited, ServerError, TransportError
 
 STATUS_TITLES = {
     "USEFUL": "Возможное влияние изменения",
@@ -130,7 +130,12 @@ def result_doc(view: ResultView, *, snapshot: dict, kind: str, generation: int, 
     paths += [f"{CLAIM_LABELS[c['kind']]}: {c['statement']} Применимость: {c['applicability'].rstrip('.')}. "
              f"Неопределённость: {c['uncertainty']}. Основания: {_evidence(c['evidence'])}" for c in view.claims]
     paths += [f"Путь: {p['description']}. Основания: {_evidence(p['evidence'])}" for p in view.paths]
-    unknowns = list(view.unknowns) + [f"Пробел входных данных: {g}" for g in gaps]
+    unknowns = [
+        "Достигли лимита обхода графа. У изменения могут быть другие потребители."
+        if item.startswith("impact_scope_truncated") else
+        "Источник кода недоступен. Список найденных потребителей может быть неполным."
+        if item.startswith("code_scope_unavailable") else item for item in view.unknowns
+    ] + [f"Пробел входных данных: {g}" for g in gaps]
     unknowns += [f"{f['source']}: {f['status']}" + (f", проверено {f['checked_at']}" if f["checked_at"] else "")
                  for f in view.freshness]
     versions = _versions(snapshot, kind, generation)
@@ -239,6 +244,8 @@ class Publisher:
         found = [c for c in backend.list_comments(resource["resource_id"]) if mine(c)]
         if len(found) > 1:
             self.store.note("duplicate_service_comments", resource["resource_id"], f"count={len(found)}")
+            if getattr(backend, "strict_create_readback", False) is True:
+                raise ProviderResponseError("duplicate_owned_comment")
         return found[0] if found else None
 
     def _failed(self, intent, exc, *, writing: bool) -> str:
@@ -271,6 +278,8 @@ class Publisher:
         rid = intent["resource_id"]
         provider = rid.split(":", 1)[0]
         connector, backend = self.connectors[provider], self.backends[provider]
+        strict_create = getattr(backend, "strict_create_readback", False) is True
+        matches = getattr(type(backend), "comment_matches", None)
         if not self.store.intent_is_current(intent):
             self.store.intent_final(intent, "SUPERSEDED", "generation_changed")
             return "superseded"
@@ -289,14 +298,22 @@ class Publisher:
         self.hook("before_send", intent)
         try:
             existing = self._locate(backend, resource, intent)
+            unchanged = bool(existing and existing.digest == intent["body_digest"] and (
+                matches is None or matches(backend, rid, existing.comment_id, doc, marker)))
         except (AuthError, RateLimited, ServerError, TransportError, ClientError, NotFound) as exc:
             return self._failed(intent, exc, writing=False)
-        if existing and existing.digest == intent["body_digest"]:
+        if unchanged:
+            self.store.clear_notice("publication_create_unconfirmed", rid)
             self.store.intent_delivered(intent, comment_id=existing.comment_id, comment_digest=existing.digest,
                                         wrote=False)
             return self._postsend(intent, connector, ingest_snapshot, "unchanged")
         if existing is None and resource["create_unknown_at"] is not None:
-            # A create of ours is in doubt and listing may lag: wait once before creating.
+            if strict_create:
+                # Time or an empty listing cannot prove that a previous POST
+                # did not take effect. Keep reconciling by read, not writing.
+                self.store.note("publication_create_unconfirmed", rid, "awaiting_verified_comment")
+                return self.store.intent_retry(intent, "outcome_unknown", state="UNKNOWN")
+            # Older connectors still use a bounded settle interval.
             settle = self.store.limits.create_settle_seconds
             waited = self.store.clock() - resource["create_unknown_at"]
             if waited < settle:
@@ -318,12 +335,30 @@ class Publisher:
                 comment_id = existing.comment_id
             else:
                 comment_id = backend.create_comment(rid, doc, marker, **write_options)
-        except NotFound:
+            if matches is not None:
+                try:
+                    if not matches(backend, rid, comment_id, doc, marker):
+                        raise ProviderResponseError("comment_write_not_confirmed")
+                except (ConnectorError, ResourceNotAllowed):
+                    raise ProviderResponseError("comment_write_not_confirmed") from None
+        except ResourceNotAllowed:
+            if strict_create and operation == "create":
+                self.store.clear_create_unknown(rid)
+            raise
+        except NotFound as exc:
+            if strict_create and operation == "create":
+                self.store.clear_create_unknown(rid)
+                return self._failed(sending, exc, writing=True)
             # Our comment was deleted between lookup and update: look again next attempt.
             self.store.forget_comment(rid, existing.comment_id if existing else "")
             return self.store.intent_retry(intent, "comment_deleted", delay=0.0, state="UNKNOWN")
         except (AuthError, RateLimited, ServerError, TransportError, ClientError) as exc:
+            if strict_create and operation == "create" and (
+                    isinstance(exc, (AuthError, RateLimited)) or
+                    isinstance(exc, ClientError) and exc.status is not None and 400 <= exc.status < 500):
+                self.store.clear_create_unknown(rid)
             return self._failed(sending, exc, writing=True)
+        self.store.clear_notice("publication_create_unconfirmed", rid)
         self.hook("after_send", sending)
         self.store.clear_notice("connection_unauthorized", provider)
         current_at_delivery = self.store.intent_delivered(sending, comment_id=comment_id,

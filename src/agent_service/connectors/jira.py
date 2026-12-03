@@ -87,6 +87,7 @@ def issue_version(fields: dict, names) -> str:
 
 class JiraConnector:
     provider = "jira"
+    strict_create_readback = True
 
     def __init__(self, client: HttpClient, auth, *, project_keys: list[str], bot_account_id: str,
                  webhook_secret: bytes, clock, fields=DEFAULT_FIELDS, comment_format="full"):
@@ -199,7 +200,27 @@ class JiraConnector:
             minutes = max(int((self.clock() - since) / 60) + 10, 10)
             jql += f" AND updated >= -{minutes}m"
         jql += " ORDER BY updated ASC"
-        out, token, seen_tokens = [], None, set()
+        candidates, resume = self._listing_batch(jql, None)
+        if resume is not None:
+            raise ClientError("reconcile_listing_incomplete")
+        return candidates
+
+    def reconcile_batch(self, continuation):
+        """One bounded portion of the scoped periodic scan.
+
+        A fixed sort and query let a resumed cursor keep the same search scope.
+        The strict bootstrap API above remains all-or-fail.
+        """
+        jql = f"project in ({','.join(self.project_keys)}) ORDER BY updated ASC, key ASC"
+        return self._listing_batch(jql, continuation)
+
+    def _listing_batch(self, jql, continuation):
+        scope = digest([jql, self.fields, self.client.base_url])
+        token, seen_tokens = None, set()
+        if continuation and continuation.get("scope") == scope:
+            token = continuation["token"]
+            seen_tokens = set(continuation["seen"])
+        out, seen_issues = [], set()
         for _ in range(20):
             query = {"jql": jql, "maxResults": 100, "fields": ",".join(self.fields + ("project", "updated"))}
             if token:
@@ -209,13 +230,14 @@ class JiraConnector:
             except ProviderResponseError:
                 raise ClientError("reconcile_listing_invalid") from None
             if not isinstance(page, dict) or not isinstance(page.get("issues"), list) \
-                    or type(page.get("isLast")) is not bool:
+                    or len(page["issues"]) > 100 or type(page.get("isLast")) is not bool:
                 raise ClientError("reconcile_listing_invalid")
             next_token = page.get("nextPageToken")
             if page["isLast"]:
                 if next_token not in (None, ""):
                     raise ClientError("reconcile_listing_incomplete")
-            elif not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+            elif (not isinstance(next_token, str) or not next_token or len(next_token) > 4096
+                  or digest(next_token) in seen_tokens or len(seen_tokens) >= 2000):
                 raise ClientError("reconcile_listing_incomplete")
             for issue in page["issues"]:
                 fields = issue.get("fields") if isinstance(issue, dict) else None
@@ -233,14 +255,15 @@ class JiraConnector:
                     continue
                 except (KeyError, TypeError, ValueError, AttributeError):
                     raise ClientError("reconcile_listing_invalid") from None
+                if snap.resource_id in seen_issues:
+                    raise ClientError("reconcile_listing_incomplete")
+                seen_issues.add(snap.resource_id)
                 out.append((snap.resource_id, snap.version))
             if page["isLast"]:
-                break
+                return out, None
             token = next_token
-            seen_tokens.add(token)
-        else:
-            raise ClientError("reconcile_listing_incomplete")
-        return out
+            seen_tokens.add(digest(token))
+        return out, {"scope": scope, "token": token, "seen": sorted(seen_tokens)}
 
     def complete_listing(self) -> bool:
         return False  # time-windowed search: absence does not mean deleted
@@ -248,8 +271,11 @@ class JiraConnector:
     # -- comments ---------------------------------------------------------
 
     def _comment(self, item: dict) -> Comment:
-        if not isinstance(item, dict) or "id" not in item or "body" not in item:
+        if not isinstance(item, dict) or "body" not in item:
             raise ProviderResponseError("invalid_comment")
+        native = item.get("id")
+        if not (type(native) is int or isinstance(native, str)) or not re.fullmatch(r"[1-9][0-9]{0,19}", str(native)):
+            raise ProviderResponseError("invalid_comment_id")
         if not isinstance(item.get("author"), dict) or not isinstance(item["author"].get("accountId"), str):
             raise ProviderResponseError("invalid_comment_author")
         marker, body_digest, generation = parse_marker(adf_text(item["body"]))
@@ -258,16 +284,24 @@ class JiraConnector:
 
     def list_comments(self, rid: str) -> list[Comment]:
         issue_id = self._issue_id(rid)
-        out, start = [], 0
+        out, start, total, ids = [], 0, None, set()
         for _ in range(10):
             page = self._call("GET", f"/rest/api/3/issue/{segment(issue_id)}/comment",
                               query={"startAt": start, "maxResults": 100, "orderBy": "created"}).json()
             if (not isinstance(page, dict) or not isinstance(page.get("comments"), list)
                     or type(page.get("total")) is not int or page["total"] < start
-                    or page.get("startAt") != start or start + len(page["comments"]) > page["total"]):
+                    or type(page.get("startAt")) is not int or page["startAt"] != start
+                    or len(page["comments"]) > 100 or start + len(page["comments"]) > page["total"]
+                    or (total is not None and total != page["total"])):
                 raise ProviderResponseError("invalid_comment_listing")
             items = page["comments"]
-            out.extend(self._comment(i) for i in items)
+            total = page["total"]
+            for item in items:
+                comment = self._comment(item)
+                if comment.comment_id in ids:
+                    raise ProviderResponseError("duplicate_comment_page_id")
+                ids.add(comment.comment_id)
+                out.append(comment)
             start += len(items)
             if start >= page["total"]:
                 break
@@ -277,25 +311,48 @@ class JiraConnector:
             raise ClientError("comment_listing_incomplete")
         return out
 
-    def get_comment(self, rid: str, comment_id: str) -> Comment | None:
+    def _read_comment(self, rid: str, comment_id: str):
         issue_id = self._issue_id(rid)
         try:
-            return self._comment(self._call("GET", f"/rest/api/3/issue/{segment(issue_id)}/comment/"
-                                                   f"{segment(comment_id)}").json())
+            item = self._call("GET", f"/rest/api/3/issue/{segment(issue_id)}/comment/"
+                                    f"{segment(comment_id)}").json()
         except NotFound:
             return None
+        comment = self._comment(item)
+        if comment.comment_id != comment_id:
+            raise ProviderResponseError("comment_readback_id_mismatch")
+        return comment, item["body"]
+
+    def get_comment(self, rid: str, comment_id: str) -> Comment | None:
+        result = self._read_comment(rid, comment_id)
+        return result[0] if result else None
+
+    def comment_matches(self, rid, comment_id, doc, marker):
+        result = self._read_comment(rid, comment_id)
+        if not result:
+            return False
+        comment, body = result
+        expected = to_adf(doc, marker, comment_format=self.comment_format)
+        return comment.author == self.bot_identity and adf_text(body) == adf_text(expected)
+
+    def _send_comment(self, method, path, doc, marker, **kwargs):
+        try:
+            return self._call(method, path, **kwargs,
+                              json_body={"body": to_adf(doc, marker, comment_format=self.comment_format)})
+        except ClientError as exc:
+            if exc.status is not None and 200 <= exc.status < 300:
+                raise ProviderResponseError("unreadable_comment_write", status=exc.status) from None
+            raise
 
     def create_comment(self, rid: str, doc: dict, marker: str) -> str:
         issue_id = self._issue_id(rid)
-        resp = self._call("POST", f"/rest/api/3/issue/{segment(issue_id)}/comment",
-                          json_body={"body": to_adf(doc, marker, comment_format=self.comment_format)})
-        return resp.required_id()
+        return self._send_comment("POST", f"/rest/api/3/issue/{segment(issue_id)}/comment", doc, marker).required_id()
 
     def update_comment(self, rid: str, comment_id: str, doc: dict, marker: str) -> None:
         issue_id = self._issue_id(rid)
         # Edits of the service comment are not news for watchers.
-        self._call("PUT", f"/rest/api/3/issue/{segment(issue_id)}/comment/{segment(comment_id)}",
-                   query={"notifyUsers": "false"}, json_body={"body": to_adf(doc, marker, comment_format=self.comment_format)})
+        self._send_comment("PUT", f"/rest/api/3/issue/{segment(issue_id)}/comment/{segment(comment_id)}",
+                           doc, marker, query={"notifyUsers": "false"})
 
     @property
     def bot_identity(self) -> str:

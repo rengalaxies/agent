@@ -29,6 +29,17 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertLess(steps.index("Smoke the built archive on loopback"),
                         steps.index("Pass qualified bytes to publication"))
 
+    def test_write_job_rechecks_and_publishes_the_qualification_receipt(self):
+        definition = workflow("agent-service-release.yml")["jobs"]
+        self.assertIn("qualification_sha", definition["qualify"]["outputs"])
+        upload = next(step for step in definition["qualify"]["steps"]
+                      if step.get("name") == "Pass qualified bytes to publication")
+        self.assertIn("dist/A/qualification.json", upload["with"]["path"])
+        steps = {step["name"]: step for step in definition["release"]["steps"] if "name" in step}
+        self.assertIn("qualification_receipt.py", steps["Check exact qualified bytes before publication"]["run"])
+        self.assertIn("QUALIFICATION_SHA", steps["Download the published asset and verify it"]["run"])
+        self.assertIn("dist/A/qualification.json", steps["Publish (refuses an existing tag)"]["run"])
+
     def test_archive_gate_requires_both_tracker_profiles(self):
         script = (WORKFLOWS.parents[1] / "tools/agent_service/box/qualify_archive.sh").read_text(encoding="utf-8")
         self.assertIn('"kaiten_installed_change_fix_restart": "PASS"', script)

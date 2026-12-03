@@ -182,7 +182,13 @@ def summary_doc(view, raw: dict, *, kind: str, gaps, earlier) -> dict:
         limits.append(
             "Ожидания потребителя не подтверждены; документационный контекст сам по себе их не доказывает."
         )
+    if any(u.get("code") == "impact_scope_truncated" for u in raw.get("unknowns", [])):
+        limits.append("Достигли лимита обхода графа. У изменения могут быть другие потребители.")
+    if any(u.get("code") == "code_scope_unavailable" for u in raw.get("unknowns", [])):
+        limits.append("Источник кода недоступен. Список найденных потребителей может быть неполным.")
     known = (
+        "impact_scope_truncated",
+        "code_scope_unavailable",
         "unmapped_call",
         "helper_semantics_unknown",
         "requirement_unknown",
