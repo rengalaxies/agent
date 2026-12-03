@@ -52,6 +52,12 @@ def jira_timestamp(value: str) -> str:
     return re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", value)
 
 
+def jira_text_fields(fields: dict) -> dict[str, str]:
+    values = {name: value if isinstance(value, str) else ", ".join(map(str, value))
+              for name, value in fields.items() if TEXT_FIELD_RE.match(name)}
+    return dict(sorted(values.items())[:8])
+
+
 def build_request(*, installation_id: str, environment: str, request_id: str, trigger_kind: str,
                   event_id: str, resource_version: str, subject: dict, repository_revisions: dict,
                   settings: dict, deadline: str) -> dict:
@@ -73,11 +79,9 @@ def build_request(*, installation_id: str, environment: str, request_id: str, tr
         "access_scope": {"view_id": view_id, "repositories": repositories, "runtime_sources": runtime_sources},
     }
     if trigger_kind == "jira":
-        text_fields = {name: value if isinstance(value, str) else ", ".join(map(str, value))
-                       for name, value in subject["fields"].items() if TEXT_FIELD_RE.match(name)}
         request["jira"] = {"project": subject["project"], "key": subject["key"], "revision": subject["revision"],
                            "updated_at": jira_timestamp(subject["updated_at"]),
-                           "text_fields": dict(sorted(text_fields.items())[:8])}
+                           "text_fields": jira_text_fields(subject["fields"])}
     else:
         request["pr"] = {"provider": subject.get("provider", "github"), "repository": subject["repository_id"], "pr_id": subject["pr_id"],
                          "base_sha": subject["base_sha"], "head_sha": subject["head_sha"]}

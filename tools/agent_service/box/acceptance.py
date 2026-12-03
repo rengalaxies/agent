@@ -202,9 +202,12 @@ class Driver:
                       lambda c: c["pr"] and f"head {pr7[:12]}" in c["pr"][0]["body"]
                       and "PAGE_DEFAULT_CHANGED 100 -> 20" in c["pr"][0]["body"])
         self.one_comment_each(c)
-        r = self.control("/deliver/jira", {"event": "created"})
-        return {"pr_first_line": c["pr"][0]["first_line"], "jira_delivery": r["status"],
-                "updates": c["updates"]}
+        c, delivery = self.jira_change("Orders: уменьшить стандартный размер страницы со 100 до 30",
+                                       return_delivery=True)
+        self.one_comment_each(c)
+        self.versions_in_comment(c, self.args.release)
+        return {"pr_first_line": c["pr"][0]["first_line"], "jira_delivery": delivery,
+                "jira_same_comment_updated": True, "updates": c["updates"]}
 
     def reinstall(self):
         A = self.args.release
@@ -322,7 +325,7 @@ class Driver:
     def manifest(self, release: str) -> dict:
         return json.loads((Path(release) / "manifest.json").read_text(encoding="utf-8"))
 
-    def jira_change(self, text: str) -> dict:
+    def jira_change(self, text: str, *, return_delivery=False):
         """Change ORD-12 and wait until the running release published a complete result for it.
 
         An update can first carry the short "new version received" text without versions; only a complete
@@ -330,11 +333,15 @@ class Driver:
         """
         before = self.comments()
         self.control("/jira/summary", {"summary": text})
-        self.control("/deliver/jira", {"event": "updated"})
+        delivery = self.control("/deliver/jira", {"event": "updated"})
+        if delivery["status"] not in (200, 202):
+            raise Check("Jira webhook was not accepted")
         c = self.wait(f"complete Jira result after '{text}'",
                       lambda c: c["updates"]["jira"] > before["updates"]["jira"]
-                      and "code_version: " in c["jira"][0]["text"], timeout=180)
-        return c
+                      and len(c["jira"]) == 1 and "code_version: " in c["jira"][0]["text"], timeout=180)
+        if len(before["jira"]) != 1 or c["jira"][0]["id"] != before["jira"][0]["id"]:
+            raise Check("Jira changed the native comment ID instead of updating in place")
+        return (c, delivery["status"]) if return_delivery else c
 
     def versions_in_comment(self, c: dict, release: str) -> dict:
         """The AnalysisResult the running process published must carry this release's code and constitution."""

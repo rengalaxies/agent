@@ -21,3 +21,9 @@ The Jira and Kaiten evidence in the repository was collected on separately pinne
 | Release identity | Read back installed manifest at each stage | Read back installed manifest at each stage | Both pass on the same SHA and archive digest. |
 
 Local/CI fixtures come first; only then repeat on an explicitly authorized non-production tracker scope. Keep the live rollout and Box pin as a separate reviewed decision with rollback evidence. A check not run is recorded as **NOT RUN**, not inferred from the historical E1/E2 reports or the offline smoke.
+
+## How the pre-publication gate proves both tracker paths
+
+`tools/agent_service/box/qualify_archive.sh` installs the candidate on a temporary prefix and first verifies GitHub/Jira delivery through Box. It then launches two independent processes through that installed archive's verified launcher and Python environment: Bitbucket → Jira and Bitbucket → Kaiten. Each process has its own queue, graph state and configuration. In both tracker profiles, a real HTTP fixture receives a comment for a source change from 100 to 20, the same native comment is updated when the contract is restored to 100, and a restart must not duplicate or rewrite the settled result. The report records the common loaded commit and the archive digest.
+
+This qualifies only local HTTP fixtures and the existing process supervisor. It does not certify live account grants, the Cloud.ru installation, Bitbucket remote mirror refresh, simultaneous tracker configuration in one process, Box provisioning of the Kaiten profile, or same-archive systemd rollback. The candidate does not change the production pin. Kaiten card text is versioned with the binding but is not asserted to influence the deterministic code analysis.

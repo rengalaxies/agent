@@ -68,13 +68,16 @@ install -m 0600 "$scratch/stand/secrets.env" "$scratch/prefix/etc/agent-service/
 "${clean[@]}" "$python" "$box_tools/acceptance.py" --stand "$scratch/stand/stand.json" --release "$release" \
   --prefix "$scratch/prefix" --supervisor process --only fresh_install,end_to_end_on_installed_release \
   --output "$scratch/acceptance.json"
-"$python" - "$expected" "$archive" "$scratch/acceptance.json" "$report" <<'PY'
+installed="$scratch/prefix/opt/agent-service/releases/$name"
+"${clean[@]}" "$python" "$box_tools/qualify_trackers.py" --installed "$installed" \
+  --scratch "$scratch/trackers" --commit "$expected" --manifest "$release/manifest.json" --report "$scratch/trackers.json"
+"$python" - "$expected" "$archive" "$scratch/acceptance.json" "$scratch/trackers.json" "$report" <<'PY'
 import hashlib
 import json
 from pathlib import Path
 import sys
 
-commit, archive, raw, output = sys.argv[1:]
+commit, archive, raw, tracker_raw, output = sys.argv[1:]
 result = json.loads(Path(raw).read_text())
 scenarios = {entry["scenario"]: entry["result"] for entry in result["scenarios"]}
 if not result["passed"] or result["supervisor"] != "process" or scenarios != {
@@ -85,6 +88,19 @@ if not result["passed"] or result["supervisor"] != "process" or scenarios != {
 end_to_end = next(entry for entry in result["scenarios"] if entry["scenario"] == "end_to_end_on_installed_release")
 if end_to_end.get("detail", {}).get("jira_delivery") not in (200, 202):
     raise SystemExit("Loopback Jira webhook was not accepted")
+if end_to_end.get("detail", {}).get("jira_same_comment_updated") is not True:
+    raise SystemExit("Loopback Jira comment did not update in place")
+trackers = json.loads(Path(tracker_raw).read_text())
+if set(trackers) != {"jira", "kaiten"} or not all(
+    profile["result"] == "PASS" and profile["same_comment"] and profile["create_requests"] == 1
+    and profile["update_requests"] >= 1 and profile["loaded_commit"] == commit
+    for profile in trackers.values()
+):
+    raise SystemExit("Installed Bitbucket tracker qualification is incomplete")
+scenarios.update({
+    "jira_installed_change_fix_restart": "PASS",
+    "kaiten_installed_change_fix_restart": "PASS",
+})
 with Path(archive).open("rb") as stream:
     archive_digest = hashlib.file_digest(stream, "sha256").hexdigest()
 Path(output).write_text(json.dumps({
@@ -93,5 +109,6 @@ Path(output).write_text(json.dumps({
     "supervisor": "process",
     "scope": "LOOPBACK_FIXTURES_ONLY",
     "scenarios": scenarios,
+    "bitbucket_tracker_profiles": trackers,
 }, indent=2) + "\n")
 PY

@@ -1,0 +1,30 @@
+# Standalone agent_service configuration for Bitbucket → Kaiten (not box.yaml).
+# Replace all sample identities and paths, keep dry_run until reviewed, and
+# provide the named variables from your service's secret store.
+installation_id: impactmap-test
+environment: sandbox
+publication: dry_run
+state_path: /var/lib/agent-service/kaiten/queue/service.sqlite
+dry_run_dir: /var/lib/agent-service/kaiten/dry-run
+reconcile_seconds: 900
+core:
+  policy_path: /etc/agent-service/kaiten-policy.json
+  state_dir: /var/lib/agent-service/kaiten/graph
+bitbucket:
+  mode: kaiten_delivery
+  workspace: your-workspace
+  workspace_uuid: 11111111-1111-1111-1111-111111111111
+  repositories:
+    your-repository:
+      uuid: 22222222-2222-2222-2222-222222222222
+      repository_id: your-repository
+  auth:
+    email_env: IMPACTMAP_BITBUCKET_EMAIL
+    token_env: IMPACTMAP_BITBUCKET_TOKEN
+kaiten:
+  base_url: https://your-tenant.kaiten.ru
+  board_ids: ["20"]
+  bot_id: "7"
+  token_env: IMPACTMAP_KAITEN_TOKEN
+  bindings:
+    "bitbucket:11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222#7": "12"

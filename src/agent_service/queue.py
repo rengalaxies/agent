@@ -301,6 +301,52 @@ class ServiceStore:
                               version_digest=row["version"][:16], reason=reason)
         return len(rows)
 
+    def jira_graph_refresh_candidates(self):
+        """Only current, published, successful Jira analysis results can be refreshed."""
+        with self._connect() as c:
+            rows = c.execute(
+                "SELECT r.resource_id, r.generation, r.version, r.snapshot, j.job_id, b.value AS graph_basis "
+                "FROM resources r JOIN jobs j USING(resource_id) "
+                "LEFT JOIN checkpoints b ON b.name='jira_graph_basis:' || j.job_id "
+                "WHERE r.kind='jira' AND r.closed=0 AND r.comment_id IS NOT NULL "
+                "AND r.published_generation=r.generation AND j.generation=r.generation AND j.state='DONE' "
+                "AND json_extract(j.result, '$.status') NOT IN ('FAILED','SUPERSEDED') ORDER BY r.resource_id")
+            return [dict(row) | {"snapshot": json.loads(row["snapshot"])} for row in rows]
+
+    def reopen_changed_jira_dependencies(self, candidates, compared) -> int:
+        """Atomically re-open still-current publications, never overwrite their prior basis."""
+        changed = [r for r in candidates if r["resource_id"] in compared
+                   and r["graph_basis"] != compared[r["resource_id"]]]
+        if not changed:
+            return 0
+        now = self.clock()
+        reopened = 0
+        with self._tx() as c:
+            for row in changed:
+                rid, basis = row["resource_id"], compared[row["resource_id"]]
+                current = c.execute(
+                    "SELECT 1 FROM resources r JOIN jobs j USING(resource_id) "
+                    "WHERE r.resource_id=? AND r.kind='jira' AND r.closed=0 AND r.version=? "
+                    "AND r.generation=? AND r.published_generation=r.generation AND r.comment_id IS NOT NULL "
+                    "AND j.job_id=? AND j.generation=r.generation AND j.state='DONE' "
+                    "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.resource_id=r.resource_id "
+                    "AND e.state='RECEIVED' AND e.event_kind<>'reconcile')",
+                    (rid, row["version"], row["generation"], row["job_id"])).fetchone()
+                if current is None:
+                    continue
+                generation = row["generation"] + 1
+                reason = "jira_graph_basis_changed"
+                event_id = f"jira_graph:{basis[:16]}:{generation}"
+                self._revoke(c, rid, generation, reason)
+                c.execute("UPDATE resources SET generation=?, updated_at=? WHERE resource_id=?",
+                          (generation, now, rid))
+                job_id = self._queue_job(c, rid, generation, row["version"], event_id, now)
+                c.execute("INSERT INTO checkpoints VALUES (?,?)", ("background_job:" + job_id, "1"))
+                self._history(c, rid, "generation_opened", generation=generation, event_id=event_id,
+                              version_digest=row["version"][:16], reason=reason)
+                reopened += 1
+        return reopened
+
     def _queue_job(self, c, resource_id, generation, version, event_id, now) -> str:
         job_id = uuid.uuid4().hex
         c.execute("INSERT INTO jobs(job_id, resource_id, generation, resource_version, event_id, state, "
@@ -433,7 +479,8 @@ class ServiceStore:
         return bool(row) and row["state"] == "RUNNING" and row["lease_owner"] == job["lease_owner"] \
             and row["generation"] == job["generation"]
 
-    def complete_job(self, job, *, state: str, result: dict | None, reason: str | None, intent: dict | None):
+    def complete_job(self, job, *, state: str, result: dict | None, reason: str | None, intent: dict | None,
+                     jira_graph_basis: str | None = None):
         """CAS: only the lease owner of the current generation stores a result and its intent."""
         now = self.clock()
         with self._tx() as c:
@@ -448,6 +495,9 @@ class ServiceStore:
             c.execute("UPDATE jobs SET state=?, result=?, reason=?, lease_owner=NULL, lease_expires=NULL, "
                       "updated_at=? WHERE job_id=?",
                       (state, canonical(result) if result is not None else None, reason, now, job["job_id"]))
+            if jira_graph_basis is not None:
+                c.execute("INSERT OR REPLACE INTO checkpoints VALUES (?,?)",
+                          ("jira_graph_basis:" + job["job_id"], jira_graph_basis))
             self._history(c, job["resource_id"], "job_" + state.lower(), generation=job["generation"], reason=reason)
             if intent is None:
                 return None

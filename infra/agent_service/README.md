@@ -138,3 +138,9 @@ Webhook: GitHub App и Jira шлют события на `https://<адрес>/w
 
 Git-зеркала (box клонирует их заново), `secrets.env` (храните в хранилище секретов
 компании), сам релиз (неизменяемый, ставится заново из архива).
+
+### Separate Bitbucket → Kaiten candidate profile
+
+[`kaiten-service.example.yaml`](kaiten-service.example.yaml) is a standalone service configuration, not an extension to `box.yaml`. It starts in `dry_run`; that selection does not publish comments. Supply your own named credentials, exact Bitbucket workspace and repository UUIDs, explicit PR-to-card bindings, and a board-scoped Kaiten bot and card binding. Provision a Git graph policy for the same installation and environment; the set of graph repository IDs must exactly match the configured Bitbucket repositories, with each root pointing at its local Git mirror. The model is off unless explicitly configured and qualified.
+
+Use a separate config, listener, state path and graph directory for Jira and Kaiten. Do not add Jira or GitHub configuration to the Kaiten delivery instance. Box's managed configuration remains the GitHub/Jira profile. The release gate uses its installed Python and verified launcher with the separate tracker profiles; a stand-level pass is not authorization to switch `publication` to `live` or to change the installed production pin.

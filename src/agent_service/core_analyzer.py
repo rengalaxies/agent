@@ -28,7 +28,8 @@ import time
 from agent_graph.contracts import GraphError, Policy
 from agent_graph.output_contracts import dump_document, parse_document
 
-from .analysis import AnalysisUnavailable
+from .analysis import AnalysisUnavailable, jira_text_fields
+from .envelope import digest
 from .intent import match_intent
 from .jira_impact import jira_result
 from agent_graph.model_result import append_model_hypotheses
@@ -53,6 +54,38 @@ class GraphOperations:
                     result[hit["id"]] = {"id": hit["id"], "service": service, "method": entity["method"],
                                          "path": entity["route"]}
         return sorted(result.values(), key=lambda o: o["id"])
+
+
+def jira_dependency_digest(intent, impacts, requirements):
+    """Inputs to Jira's preliminary graph answer, without volatile sampling/scan data."""
+    pertinent_rules = set()
+    targets = {}
+    for impact in impacts:
+        operation = impact["target"]["id"]
+        pertinent_rules.update((operation, p["consumer"]) for p in impact["paths"] if p["depth"] == 1)
+        relationships = {}
+        for rid, view in impact["relationships"].items():
+            bases = []
+            for b in view["bases"]:
+                if b["origin"] == "code":
+                    # Fragment-based stable id changes when the call changes, not on a new Git pin.
+                    value = [b["id"], b.get("callsite"), b.get("usage")]
+                elif b["origin"] == "runtime":
+                    # Individual observation windows and their ids churn even with unchanged topology.
+                    value = [b["source"], b.get("semantic_level"), b.get("method"), b.get("route")]
+                else:
+                    continue
+                bases.append(digest([b["origin"], b["freshness"]["status"], b["freshness"]["reasons"], value]))
+            relationships[rid] = [view["status"], view["conflicts"], sorted(set(bases))]
+        owners = {a["service"]["service"]: [a["owner"]["status"], a["owner"].get("source"),
+                                           sorted(t["team"] for t in a["owner"]["teams"])]
+                  for a in impact["affected"]}
+        targets[operation] = dict(paths=impact["paths"], relationships=relationships, owners=owners,
+                                  unknowns=impact["unknowns"], truncated=impact["truncated"])
+    selected = sorted((r["operation_id"], r["consumer"], r["id"], r["predicate"]) for r in requirements
+                      if (r["operation_id"], r["consumer"]) in pertinent_rules)
+    return digest(["jira_dependencies_v1", intent.reason, intent.confidence, sorted(intent.services),
+                   targets, selected])
 
 
 class CoreAnalyzer:
@@ -130,8 +163,6 @@ class CoreAnalyzer:
         """
         from agent_graph import PROFILE
 
-        from .envelope import digest
-
         settings = {k: v for k, v in self.request_settings().items() if k != "graph_version"}
         return digest({**settings, "profile": PROFILE})
 
@@ -142,8 +173,36 @@ class CoreAnalyzer:
     def reconcile_graph(self, revisions: dict) -> list[dict]:
         """Periodic re-read of code (at the default branches), runtime windows and ownership."""
         _, _, maintainer = self._parts()
+        self._local.reconciled_context = None
         results = maintainer.reconcile(revisions, now=datetime.now(timezone.utc))
+        self._local.reconciled_context = next((r["context_id"] for r in results if r.get("source") == "code"
+                                              and r.get("status") == "OK"), None)
         return [{k: r[k] for k in ("source", "version", "status", "error") if k in r} for r in results]
+
+    def published_jira_dependency_bases(self, candidates):
+        """Re-evaluate the current scoped graph inputs, not the old published prose."""
+        context_id = getattr(self._local, "reconciled_context", None)
+        if not context_id or not candidates:
+            return {}
+        context = self.graph.context(context_id)
+        query = self.query()
+        operations = GraphOperations(query).operations()
+        impact_cache = {}
+        result = {}
+        for candidate in candidates:
+            texts = list(jira_text_fields(candidate["snapshot"]["fields"]).values())
+            intent = match_intent(operations, texts)
+            for op in intent.operation_ids:
+                if op not in impact_cache:
+                    impact_cache[op] = query.impact(op, depth=2, limit=50)
+            result[candidate["resource_id"]] = jira_dependency_digest(
+                intent, [impact_cache[op] for op in intent.operation_ids], context["graph"]["requirements"])
+        return result
+
+    def analyzed_jira_dependency_basis(self, request_id):
+        """Private receipt for the exact graph used by this successful Jira analysis."""
+        receipt = getattr(self._local, "jira_basis", None)
+        return receipt[1] if receipt is not None and receipt[0] == request_id else None
 
     def graph_html(self) -> str:
         """Rendered on its own short-lived connection: it is called from the web server's thread pool."""
@@ -197,6 +256,7 @@ class CoreAnalyzer:
     def analyze(self, request: dict, *, attachments: dict, cancelled) -> dict:
         from agent_graph.results import change_result, failed_result
 
+        self._local.jira_basis = None
         req = parse_document(request)
         meta = dict(code_version=self.code_version, constitution_version=self.constitution_version,
                     correlation_id=req.request_id)
@@ -234,6 +294,9 @@ class CoreAnalyzer:
                                      code_version=self.code_version, constitution_version=self.constitution_version,
                                      started_at=started, seconds=time.monotonic() - clock)
                 result = parse_document(append_model_hypotheses(dump_document(result), graph, context, investigation))
+                if result.status not in ("FAILED", "SUPERSEDED"):
+                    self._local.jira_basis = (req.request_id, jira_dependency_digest(
+                        intent, impacts, context["graph"]["requirements"]))
         except GraphError as exc:
             if str(exc) in ("sources_changed_during_scan", "busy"):
                 raise AnalysisUnavailable("source_unavailable") from None

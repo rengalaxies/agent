@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 
+from agent_graph.contracts import GraphError
 from agent_graph.output_contracts import ContractError
 
 from .analysis import AnalysisUnavailable, build_request, view_from_result
@@ -263,8 +264,11 @@ class Service:
         intent = {"kind": "result", "result_digest": digest(result) if isinstance(result, dict) else None,
                   "body": canonical(doc), "body_digest": doc_digest(doc),
                   "marker": resource_marker(self.installation_id, job["resource_id"])}
+        basis = getattr(self.analyzer, "analyzed_jira_dependency_basis", None)
+        private = ({"jira_graph_basis": basis(request["request_id"])}
+                   if basis is not None and snapshot.kind == "jira" and view.compatible else {})
         created = self.store.complete_job(job, state="ANALYZED", result=result if isinstance(result, dict) else None,
-                                          reason=view.reason_code, intent=intent)
+                                          reason=view.reason_code, intent=intent, **private)
         return "analyze:done" if created else "analyze:superseded"
 
     # -- reconciliation ---------------------------------------------------
@@ -299,8 +303,25 @@ class Service:
                                              f"reconcile:{resource['resource_id']}:absent:{int(started)}")
             self.store.checkpoint(name, str(started))
         graph = self.reconcile_graph()
+        basis_rebuild = self.reanalyse_on_new_basis(graph)
         return {"recovered": recovered, "revived": revived, "enqueued": added, "graph": graph,
-                "reanalysed": self.reanalyse_on_new_basis(graph)}
+                "reanalysed": basis_rebuild, "graph_reanalysed": self.reanalyse_changed_jira_dependencies(graph)}
+
+    def reanalyse_changed_jira_dependencies(self, graph) -> int:
+        compare = getattr(self.analyzer, "published_jira_dependency_bases", None)
+        jira = self.connectors.get("jira")
+        if compare is None or jira is None or not getattr(jira, "analysis_ready", True):
+            return 0
+        if not graph or not any(r.get("source") == "code" and r.get("status") == "OK" for r in graph):
+            return 0
+        candidates = self.store.jira_graph_refresh_candidates()
+        try:
+            current_bases = compare(candidates)
+        except GraphError as exc:
+            self.store.note("jira_graph_refresh_failed", None, exc.code)
+            return 0
+        self.store.clear_notice("jira_graph_refresh_failed", None)
+        return self.store.reopen_changed_jira_dependencies(candidates, current_bases)
 
     def reanalyse_on_new_basis(self, graph) -> int:
         """A new analysis basis (extractor profile, constitution, view) re-analyses open resources.

@@ -29,6 +29,11 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertLess(steps.index("Smoke the built archive on loopback"),
                         steps.index("Pass qualified bytes to publication"))
 
+    def test_archive_gate_requires_both_tracker_profiles(self):
+        script = (WORKFLOWS.parents[1] / "tools/agent_service/box/qualify_archive.sh").read_text(encoding="utf-8")
+        self.assertIn('"kaiten_installed_change_fix_restart": "PASS"', script)
+        self.assertIn('"jira_same_comment_updated"', script)
+
     def test_candidate_smoke_precedes_positive_qualification_evidence(self):
         steps = workflow("pilot-candidate.yml")["jobs"]["qualify"]["steps"]
         names = [step.get("name") for step in steps]

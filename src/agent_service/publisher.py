@@ -311,11 +311,13 @@ class Publisher:
         sending = {**intent, "state": "SENDING"}
         try:
             self.hook("sending", sending)
+            write_options = ({"expected_intent": sending}
+                             if getattr(backend, "requires_publication_intent", False) is True else {})
             if existing:
-                backend.update_comment(rid, existing.comment_id, doc, marker)
+                backend.update_comment(rid, existing.comment_id, doc, marker, **write_options)
                 comment_id = existing.comment_id
             else:
-                comment_id = backend.create_comment(rid, doc, marker)
+                comment_id = backend.create_comment(rid, doc, marker, **write_options)
         except NotFound:
             # Our comment was deleted between lookup and update: look again next attempt.
             self.store.forget_comment(rid, existing.comment_id if existing else "")
