@@ -62,3 +62,6 @@ ImpactMap показывает, чьего подтверждения не хв�
 
 
 [Offline rollout-scope guard: independently pinned inventory and exact test coverage](docs/product/pilot/ROLLOUT-SCOPE-GUARD.md). This is a candidate example, not live integration.
+
+
+[Independent decision audit: standalone launch NO-GO; shadow comparison only](docs/product/pilot/INDEPENDENT-AUDIT-2026-12-03.md).

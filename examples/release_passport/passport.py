@@ -8,6 +8,7 @@ The gate has no commands, deployment credentials, or publication capability.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -22,6 +23,7 @@ _NAME = re.compile(r"[A-Za-z0-9_.:/-]{1,200}")
 _OUTCOMES = {"PASS", "FAIL", "ERROR"}
 _MAX_TTL = 86_400
 _DOMAIN = b"impactmap:consumer-receipt:v1\0"
+_COVERAGE_UNKNOWNS = {"impact_scope_truncated", "code_scope_unavailable", "unclassified_change"}
 
 
 def _canon(value):
@@ -47,6 +49,22 @@ class Discovery:
     code_present: bool
     source_sha: str | None = None
     evidence_sha256: str | None = None
+    # None is the explicitly manual/offline fixture path. A typed result uses
+    # an empty tuple for a missing basis, not None, so it cannot bypass checks.
+    consumer_snapshots: tuple[tuple[str, str], ...] | None = None
+    observed_repositories: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    source_windows: tuple[tuple[str | None, str | None], ...] = ()
+
+
+def _current(freshness):
+    return freshness.status == "CURRENT" and not freshness.reasons
+
+
+def _current_code(evidence, repository, commits):
+    return (evidence.origin == "code" and evidence.repository == repository
+            and evidence.snapshot == "GIT_COMMIT" and evidence.commit in commits
+            and evidence.provenance == "AUTHENTIC" and evidence.sufficiency == "SUPPORTED_WITHIN_PROFILE"
+            and _current(evidence.freshness))
 
 
 def discovery_from_result(raw, *, provider, provider_source, repository=None):
@@ -60,9 +78,9 @@ def discovery_from_result(raw, *, provider, provider_source, repository=None):
     try:
         result = parse_document(raw)
     except ContractError:
-        return Discovery("", provider, None, (), False, False, provider_source)
+        return Discovery("", provider, None, (), False, False, provider_source, consumer_snapshots=())
     if not isinstance(result, AnalysisResult):
-        return Discovery("", provider, None, (), False, False, provider_source)
+        return Discovery("", provider, None, (), False, False, provider_source, consumer_snapshots=())
     scope = f"{result.installation_id}/{result.environment}"
     repository = repository or provider
     deltas = [d for d in result.deltas if d.operation.service == provider and d.code == "OPERATION_REMOVED"
@@ -71,19 +89,58 @@ def discovery_from_result(raw, *, provider, provider_source, repository=None):
     evidences = {e.id: e for e in result.evidence}
     operation = f"{deltas[0].operation.method} {deltas[0].operation.route}" if len(deltas) == 1 else None
     precise = bool(operation and len(result.deltas) == 1)
-    observed = {f.consumer.service for f in result.findings if f.code == "OPERATION_REMOVED"
+    findings = [f for f in result.findings if f.code == "OPERATION_REMOVED"
                 and f.consumer.installation_id == result.installation_id
-                and f.consumer.environment == result.environment}
-    pinned = any(s.role == "head" and s.repository == repository and s.mode == "GIT_COMMIT"
-                 and s.commit == provider_source for s in result.snapshots)
+                and f.consumer.environment == result.environment]
+    observed = {}
+    for finding in findings:
+        observed.setdefault(finding.consumer.service, set()).add(finding.callsite.repository)
+
+    scopes = {}
+    for snap in result.snapshots:
+        scopes.setdefault((snap.role, snap.repository), []).append(snap)
+    # A consumer basis is only the named Git snapshot with the consumer role.
+    bases = {repo: records[0].commit for (role, repo), records in scopes.items()
+             if role == "consumer" and len(records) == 1 and records[0].mode == "GIT_COMMIT"}
+    head = scopes.get(("head", repository), [])
+    base = scopes.get(("base", repository), [])
+    pinned = (len(head) == len(base) == 1 and head[0].mode == base[0].mode == "GIT_COMMIT"
+              and head[0].commit == provider_source)
     cites = [evidences[r] for r in deltas[0].evidence_refs] if precise else []
-    code_present = pinned and any(e.origin == "code" and e.repository == repository
-                                  and e.snapshot == "GIT_COMMIT" and e.provenance == "AUTHENTIC"
-                                  and e.sufficiency == "SUPPORTED_WITHIN_PROFILE" for e in cites)
-    complete = (precise and not result.gaps and result.model is None and
-                (result.status == "USEFUL" or result.reason_code == "no_consumer_found_within_profile"))
+    # A removal is established by the old declaration, not an unrelated
+    # reachable blob from the same repository.
+    provider_code = [e for e in cites if pinned and _current_code(e, repository, (base[0].commit,))]
+    code_present = bool(provider_code)
+
+    git_sources = {}
+    for source in result.source_freshness:
+        if source.source_kind == "git":
+            git_sources.setdefault(source.source_id, []).append(source.freshness)
+    scope_repos = {s.repository for s in result.snapshots if s.role in ("head", "consumer")}
+    code_sources_current = all(len(git_sources.get(r, ())) == 1 and _current(git_sources[r][0])
+                               for r in scope_repos)
+    finding_code = []
+    for finding in findings:
+        callsite = finding.callsite
+        if (callsite.service != finding.consumer.service or callsite.installation_id != result.installation_id
+                or callsite.environment != result.environment or callsite.repository not in bases):
+            continue
+        matching = [e for ref in finding.evidence_refs if (e := evidences[ref])
+                    and _current_code(e, callsite.repository, (bases[callsite.repository],))
+                    and e.path == callsite.path and e.start_line <= callsite.line <= e.end_line]
+        if matching:
+            finding_code.append(matching[0])
+    no_coverage_unknowns = not any(u.code in _COVERAGE_UNKNOWNS for u in result.unknowns)
+    complete = (precise and not result.gaps and no_coverage_unknowns and code_sources_current
+                and len(finding_code) == len(findings) and result.model is None
+                and (result.status == "USEFUL" or result.reason_code == "no_consumer_found_within_profile"))
+    freshness = ([f for r in sorted(scope_repos) for f in git_sources.get(r, ())]
+                 + [e.freshness for e in provider_code + finding_code])
+    windows = tuple(dict.fromkeys((f.valid_from, f.valid_until) for f in freshness
+                                  if f.valid_from is not None or f.valid_until is not None))
     return Discovery(scope, provider, operation, tuple(sorted(observed)), complete, code_present,
-                     provider_source, _hash(result.model_dump(mode="json")))
+                     provider_source, _hash(result.model_dump(mode="json")), tuple(sorted(bases.items())),
+                     tuple((name, tuple(sorted(repos))) for name, repos in sorted(observed.items())), windows)
 
 
 @dataclass(frozen=True)
@@ -144,6 +201,7 @@ class Plan:
     evidence_sha256: str | None
     prior_plan_sha256: str | None
     blockers: tuple[str, ...]
+    source_windows: tuple[tuple[str | None, str | None], ...] = ()
 
     @property
     def sha256(self):
@@ -187,6 +245,8 @@ def compile_plan(policy, discovery, *, provider_source, artifact, consumers, non
     if not required:
         blockers.append("zero_required_consumers")
     configured = {c.consumer for c in policy.checks}
+    typed_basis = dict(discovery.consumer_snapshots) if discovery.consumer_snapshots is not None else None
+    observed_repos = dict(discovery.observed_repositories)
     pins = []
     for name in sorted(required):
         if name not in configured:
@@ -196,8 +256,17 @@ def compile_plan(policy, discovery, *, provider_source, artifact, consumers, non
             blockers.append(f"missing_consumer_sha:{name}")
         else:
             pins.append((name, pin))
+            if typed_basis is not None:
+                # For a retained/mandatory consumer with no current finding,
+                # only an exact repository identity is available. A differing
+                # service-to-repository mapping needs a future trusted input.
+                repositories = observed_repos.get(name, (name,))
+                if len(repositories) != 1 or repositories[0] not in typed_basis:
+                    blockers.append(f"missing_consumer_discovery_pin:{name}")
+                elif typed_basis[repositories[0]] != pin:
+                    blockers.append(f"consumer_discovery_pin_mismatch:{name}")
     return Plan(policy.sha256, *identity, provider_source, artifact, nonce, tuple(sorted(required)), tuple(pins),
-                discovery.evidence_sha256, prior.sha256 if prior else None, tuple(blockers))
+                discovery.evidence_sha256, prior.sha256 if prior else None, tuple(blockers), discovery.source_windows)
 
 
 @dataclass(frozen=True)
@@ -263,9 +332,24 @@ def _check_receipt(plan, check, receipt, now):
     return {"PASS": None, "FAIL": "consumer_check_failed", "ERROR": "consumer_check_error"}[result]
 
 
+def _source_window_current(now, windows):
+    try:
+        moment = datetime.fromtimestamp(now, timezone.utc)
+        for first, until in windows:
+            if first is not None and moment < datetime.fromisoformat(first):
+                return False
+            if until is not None and moment >= datetime.fromisoformat(until):
+                return False
+        return True
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
 def evaluate(policy, plan, receipts, *, now):
     """Only separately trusted policy keys can satisfy a request for review."""
     blockers = list(plan.blockers)
+    if plan.source_windows and (type(now) is not int or not _source_window_current(now, plan.source_windows)):
+        blockers.append("discovery_source_window_not_current")
     passed, by_check = [], {}
     checks = {(c.consumer, c.check_id): c for c in policy.checks if c.consumer in plan.required_consumers}
     if plan.policy_sha256 != policy.sha256 or (plan.scope, plan.provider, plan.operation) != (
