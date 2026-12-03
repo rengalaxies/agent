@@ -158,13 +158,16 @@ class Graph:
             results.append(outcome)
         return dict(schema=SCHEMA, results=results)
 
-    def _evidence(self, context, citation):
+    def _evidence(self, context, citation, *, generated=False):
+        # Only the internal result builder passes generated extractor citations here.
+        # Public evidence reads and proposal admission still enforce the tool window.
         citation = Citation.model_validate(citation) if isinstance(citation, dict) else citation
         source = context["sources"].get(citation.source_id)
         if not source:
             raise GraphError("not_found")
         if (citation.end_line < citation.start_line
-                or citation.end_line - citation.start_line + 1 > self.policy.limits.max_tool_lines):
+                or (not generated
+                    and citation.end_line - citation.start_line + 1 > self.policy.limits.max_tool_lines)):
             raise GraphError("evidence_range_limit")
         lines = source["text"].splitlines()
         if citation.end_line > len(lines):

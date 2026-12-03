@@ -56,7 +56,7 @@ class _Builder:
         """Re-validate the exact quote, then describe it as pinned code evidence."""
         source = self.sources[citation["source_id"]]
         context = next(c for c in self.contexts if citation["source_id"] in c["sources"])
-        self.graph._evidence(context, citation)
+        self.graph._evidence(context, citation, generated=True)
         id = "ev:" + digest([citation["source_id"], citation["start_line"], citation["end_line"]])[:40]
         pinned = source.get("snapshot") == "GIT_COMMIT"
         self.evidence[id] = dict(

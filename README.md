@@ -46,7 +46,7 @@ ImpactMap — разворачиваемый в контуре компании 
 - [Последняя сводка основной ветки и датированная история](docs/implementation/autonomous-mvp/READINESS.md).
 - [Preflight 11 ноября](docs/implementation/autonomous-mvp/preflight-2026-11-11/README.md), [технический статус](docs/implementation/autonomous-mvp/STATUS.md).
 - [Инструкции существующей сервисной поставки](infra/agent_service/README.md) применяются к описанным там версиям и конфигурациям.
-- [Открытый PR №71](https://github.com/rengalaxies/agent/pull/71) — отдельная ранняя работа; он не является кодом испытаний 22 ноября.
+- [Как квалифицировать один релиз для Jira и Kaiten](docs/implementation/autonomous-mvp/TRACKER-RELEASE-ACCEPTANCE.md): что перенести из E2, какие проверки провести на одном архиве и когда менять закреплённую поставку.
 
 Готовность повторяемой поставки и новый запуск в живом контуре остаются открытыми. [Пакет защиты](docs/product/pilot/DEFENSE-2026-11-27.md#код-и-воспроизведение).
 

@@ -69,15 +69,17 @@ def jira_result(request, query, impacts: list[dict], *, context: dict, intent, c
             view = impact["relationships"][path["relationship_refs"][-1]]
             consumer = path["consumer"]
             code_refs = [b["id"] for b in view["bases"] if b["origin"] == "code"]
+            current_code = [b for b in view["bases"] if b["origin"] == "code"
+                            and b["freshness"]["status"] == "CURRENT"]
             runtime_refs = [b["id"] for b in view["bases"] if b["origin"] == "runtime"]
             # Graph operation ids use the core operation_id formula, so requirements match directly.
             rules = [r for r in requirements if r["consumer"] == consumer and r["operation_id"] == impact["target"]["id"]]
             facts = []
-            if code_refs and not path["service_level"]:
-                call = next((b for b in view["bases"] if b["origin"] == "code" and b.get("callsite")), None)
+            if current_code and path["status"] == "ACTIVE" and not path["service_level"]:
+                call = next((b for b in current_code if b.get("callsite")), None)
                 where = f" at {call['repository']}:{call['path']}:{call['callsite']['line']}" if call else ""
                 facts.append(_claim(claims, "fact", f"{consumer} calls {route} of {op['service']}{where}.",
-                                    code_refs + runtime_refs, "LOW", [], subject=op,
+                                    [b["id"] for b in current_code], "LOW", [], subject=op,
                                     applicability=f"Graph {impact['graph_version']}; static profile {PROFILE}."))
             risk_unknowns = ["jira_without_diff"] + ([] if rules else ["requirement_unknown"])
             if path["service_level"]:
@@ -136,7 +138,8 @@ def jira_result(request, query, impacts: list[dict], *, context: dict, intent, c
                    "preliminary impact area, not a proven break.")
     else:
         status, reason = "PARTIAL", "coverage_gaps"
-        summary = "Only runtime edges without a route link the named operation to consumers."
+        summary = ("The links to consumers are historical, unresolved or runtime-only. "
+                   "Current code evidence does not confirm the affected paths.")
     document = {
         "schema": "agent-graph-output", "schema_version": SCHEMA_VERSION, "kind": "analysis_result",
         "profile": PROFILE, "code_version": code_version, "constitution_version": constitution_version,

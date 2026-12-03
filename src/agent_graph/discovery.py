@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 from collections import Counter
 import re
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .contracts import Policy, digest, load_json
 
@@ -98,6 +98,40 @@ def imports(tree):
     return modules, functions
 
 
+def openapi_reference_basis(document, roots):
+    """Track local component references without fetching external documents or expanding cycles."""
+    seen, references, pending = set(), [], list(roots)
+    unsupported = False
+    while pending:
+        value = pending.pop()
+        if isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, dict):
+            pending.extend(value.values())
+            unsupported |= "$dynamicRef" in value or "$recursiveRef" in value or "$id" in value
+            if "$ref" not in value:
+                continue
+            ref = value["$ref"]
+            if not isinstance(ref, str) or not ref.startswith("#/components/"):
+                unsupported = True
+                continue
+            pointer = unquote(ref[1:])
+            if pointer in seen:
+                continue
+            seen.add(pointer)
+            target = document
+            for component in pointer[1:].split("/"):
+                component = component.replace("~1", "/").replace("~0", "~")
+                if not isinstance(target, dict) or component not in target:
+                    unsupported = True
+                    break
+                target = target[component]
+            else:
+                references.append([pointer, target])
+                pending.append(target)
+    return sorted(references, key=lambda pair: pair[0]), unsupported
+
+
 def providers(policy, sources):
     operations, gaps = [], []
     for source in sources.values():
@@ -114,11 +148,16 @@ def providers(policy, sources):
                     for method, operation in item.items():
                         if method not in METHODS or not isinstance(operation, dict):
                             continue
+                        path_parameters = item.get("parameters")
+                        referenced_basis, unsupported_ref = openapi_reference_basis(data, [path_parameters, operation])
+                        if unsupported_ref:
+                            gaps.append(dict(code="openapi_ref_unsupported", source_id=source["id"]))
                         op = dict(id=operation_id(policy, source["service"], method, path),
                                   service=source["service"], method=method.upper(), path=path,
                                   evidence=[evidence(source)], default_known=False,
-                                  # Tracked basis: the operation object and path-level parameters.
-                                  tracked_basis=[digest([item.get("parameters"), operation])])
+                                  # Include the local component closure, not unrelated components.
+                                  tracked_basis=[digest([path_parameters, operation])]
+                                  + ([digest(referenced_basis)] if referenced_basis else []))
                         effective, referenced = {}, False
                         for level in (item, operation):
                             parameters = level.get("parameters", [])
@@ -427,7 +466,7 @@ def consumers(policy: Policy, sources, operations):
             elif "page_size" in keys or "page_size" in parse_qs(urlsplit(url).query):
                 usage = "EXPLICIT_PAGE_SIZE"
             op = matches[0]
-            dep = dict(id=digest([op["id"], source["repository"], source["path"], call.lineno]),
+            dep = dict(id=digest([op["id"], source["repository"], source["path"], call.lineno, call.col_offset]),
                        operation_id=op["id"], consumer=source["service"], repository=source["repository"],
                        path=source["path"], call_line=call.lineno, status="STATIC_RESOLVED", usage=usage,
                        environment=policy.environment, evidence=[evidence(source, call)],

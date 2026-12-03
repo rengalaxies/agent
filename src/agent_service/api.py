@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import hmac
 
 from fastapi import FastAPI, Request
@@ -11,7 +12,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from .connectors.base import MAX_WEBHOOK_BYTES
 
 
-def create_app(service, *, status_token: str | None = None) -> FastAPI:
+def create_app(service, *, status_token: str | None = None,
+               worker_ready: Callable[[], bool] | None = None) -> FastAPI:
     app = FastAPI(title="agent-service", docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.post("/webhooks/{provider}")
@@ -31,6 +33,12 @@ def create_app(service, *, status_token: str | None = None) -> FastAPI:
     async def healthz():
         # Liveness only: says nothing about Jira/Git permissions or the analysis.
         return {"live": True}
+
+    @app.get("/readyz")
+    async def readyz():
+        # Queue processing readiness, not a check of every upstream provider.
+        ready = worker_ready is not None and worker_ready()
+        return JSONResponse({"ready": ready}, status_code=200 if ready else 503)
 
     def authorized(request: Request) -> bool:
         supplied = request.headers.get("authorization", "")

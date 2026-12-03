@@ -1,8 +1,8 @@
 """Advisory, offline HTTP evidence graph. Independent of research release gates."""
 
-# Revision 6 also invalidates explicit setattr/delattr mutation of positive bindings.
-# Saved v4/v5 contexts and knowledge require revalidation; schemas are unchanged.
-PROFILE = "http-requests-6"
+# Revision 7 tracks local OpenAPI reference graphs and distinct same-line callsites.
+# Earlier contexts and knowledge require revalidation; schemas are unchanged.
+PROFILE = "http-requests-7"
 SCHEMA = "agent-graph-1"
 
 

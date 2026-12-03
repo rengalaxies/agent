@@ -22,6 +22,14 @@ from .queue import ServiceStore
 TRIGGER = {"pr": "pr", "jira": "jira"}
 
 
+# Preserve ingress-first scheduling for ordinary bursts, then reserve one turn
+# each for publication and analysis. An empty preferred stage never idles work.
+_STAGE_ORDER = (("ingest", "publish", "analyze"),) * 8 + (
+    ("publish", "ingest", "analyze"),
+    ("analyze", "ingest", "publish"),
+)
+
+
 class Service:
     def __init__(self, *, store: ServiceStore, connectors: dict, analyzer, installation_id: str, environment: str,
                  analysis_settings: dict | None = None, backends: dict | None = None, hook=None, worker_id=None, documentation=None):
@@ -31,6 +39,7 @@ class Service:
         self.analysis_settings = analysis_settings or {}
         self.hook = hook or (lambda phase, item: None)
         self.worker_id = worker_id or uuid.uuid4().hex
+        self._stage_slot = 0
         for backend in (backends or connectors).values():
             bind = getattr(backend, "bind_store", None)
             if bind is not None:
@@ -62,23 +71,36 @@ class Service:
 
     def step(self) -> str | None:
         self.store.unblock_due()
-        event = self.store.due_event(providers=set(self.connectors))
-        if event:
-            return self._ingest(event)
         eligible = {name for name, connector in self.connectors.items()
                     if getattr(connector, 'analysis_ready', True)}
         publishable = {name for name in eligible if getattr(self.connectors[name], 'publication_ready', True)}
-        intent = self.store.claim_intent(self.worker_id, providers=publishable)
-        if intent:
-            try:
-                return "publish:" + self.publisher.publish(intent, ingest_snapshot=self._apply)
-            except ResourceNotAllowed as exc:
-                self.store.intent_final(intent, "FAILED", exc.code)
-                return "publish:failed"
-        job = self.store.claim_job(self.worker_id, providers=eligible)
-        if job:
-            return self._analyze(job)
+        for stage in _STAGE_ORDER[self._stage_slot]:
+            if stage == "ingest":
+                event = self.store.due_event(providers=set(self.connectors))
+                if not event:
+                    continue
+                self._advance_stage()
+                return self._ingest(event)
+            elif stage == "publish":
+                intent = self.store.claim_intent(self.worker_id, providers=publishable)
+                if not intent:
+                    continue
+                self._advance_stage()
+                try:
+                    return "publish:" + self.publisher.publish(intent, ingest_snapshot=self._apply)
+                except ResourceNotAllowed as exc:
+                    self.store.intent_final(intent, "FAILED", exc.code)
+                    return "publish:failed"
+            else:
+                job = self.store.claim_job(self.worker_id, providers=eligible)
+                if job:
+                    self._advance_stage()
+                    return self._analyze(job)
+        self._stage_slot = 0
         return None
+
+    def _advance_stage(self) -> None:
+        self._stage_slot = (self._stage_slot + 1) % len(_STAGE_ORDER)
 
     def run_until_idle(self, max_steps: int = 500) -> list[str]:
         done = []

@@ -14,6 +14,7 @@ code relationship.
 """
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -104,8 +105,13 @@ class GraphQuery:
         reasons, stale, extra = [], False, {}
         if b["closed_version"] is not None:
             return Freshness(status="STALE", checked_at=b["checked_at"], reasons=["basis_changed"]).model_dump()
-        if state and state["status"] == "UNAVAILABLE":
+        provider_states = (self._sources.get(("code", repo)) for repo in data.get("provider_repositories", []))
+        if ((state and state["status"] == "UNAVAILABLE")
+                or any(provider and provider["status"] == "UNAVAILABLE" for provider in provider_states)):
             reasons.append("source_unavailable")
+            stale = True
+        if b["origin"] == "code" and data.get("coverage_incomplete"):
+            reasons.append("partial_coverage")
             stale = True
         if b["origin"] == "code" and data.get("profile") != PROFILE:
             reasons.append("basis_changed")
@@ -318,49 +324,68 @@ class GraphQuery:
         limit = bounded(limit)
         root = self._entities[entity]
         paths, seen_rels, unknowns = [], {}, []
+        by_target = defaultdict(list)
+        for r in self._rels.values():
+            if r["kind"] == "calls":
+                by_target[r["target"]].append(r["id"])
 
         def incoming(service, operations):
             sid = entity_id(service_entity(self.installation_id, self.environment, service))
             targets = set(operations) | {sid}
             views = []
-            for r in sorted(self._rels.values(), key=lambda r: r["id"]):
-                if r["kind"] == "calls" and r["target"] in targets:
-                    view = seen_rels.get(r["id"]) or self.relationship(r["id"], history=False)
-                    if view["status"] != "RETRACTED":
-                        views.append(view)
-            # A service-level runtime edge adds nothing for a consumer already linked to
-            # an operation; it stays only where no route is known.
-            precise = {v["source"]["service"] for v in views if v["target"]["kind"] == "operation"}
+            for rid in sorted(rid for target in targets for rid in by_target[target]):
+                if rid not in seen_rels:
+                    seen_rels[rid] = self.relationship(rid, history=False)
+                view = seen_rels[rid]
+                if view["status"] != "RETRACTED":
+                    views.append(view)
+            # Prefer route precision at equal freshness. A historic precise
+            # edge must not hide a current service-level observation.
+            strength = {"STALE": 0, "CONFLICT": 1, "ACTIVE": 2}
+            precise = {}
             for view in views:
-                if view["target"]["kind"] == "service" and view["source"]["service"] in precise:
+                if view["target"]["kind"] == "operation":
+                    consumer = view["source"]["service"]
+                    precise[consumer] = max(precise.get(consumer, -1), strength[view["status"]])
+            for view in views:
+                if (view["target"]["kind"] == "service"
+                        and precise.get(view["source"]["service"], -1) >= strength[view["status"]]):
                     continue
-                seen_rels[view["id"]] = view
                 yield view
 
-        def walk(service, operations, trail, visited, level):
+        operations = [entity] if root["kind"] == "operation" else self.operations_of(root["service"])
+        frontier = deque([(root["service"], operations, [], {root["service"]}, "ACTIVE")])
+        weakest = {"ACTIVE": 0, "CONFLICT": 1, "STALE": 2}
+        truncated = False
+        while frontier and not truncated:
+            service, operations, trail, visited, status = frontier.popleft()
             for view in incoming(service, operations):
                 consumer = view["source"]["service"]
                 if consumer in visited:
                     continue
+                if len(paths) == limit:
+                    truncated = True
+                    break
                 path = trail + [view["id"]]
-                paths.append(dict(relationship_refs=path, depth=level, consumer=consumer,
-                                  service_level=view["target"]["kind"] == "service", status=view["status"]))
-                if level < depth:
-                    walk(consumer, self.operations_of(consumer), path, visited | {consumer}, level + 1)
+                path_status = max(status, view["status"], key=weakest.__getitem__)
+                paths.append(dict(relationship_refs=path, depth=len(path), consumer=consumer, status=path_status))
+                if len(path) < depth:
+                    frontier.append((consumer, self.operations_of(consumer), path, visited | {consumer}, path_status))
 
-        operations = [entity] if root["kind"] == "operation" else self.operations_of(root["service"])
-        walk(root["service"], operations, [], {root["service"]}, 1)
-        paths = paths[:limit]
+        routeless = set()
         for p in paths:
             labels = []
+            p["service_level"] = False
             for rid in reversed(p["relationship_refs"]):
                 v = seen_rels[rid]
                 t = v["target"]
                 labels.append(f'{v["source"]["service"]} -> {t["service"]}'
                               + (f' {t["method"]} {t["route"]}' if t["kind"] == "operation" else " (service level)"))
+                if t["kind"] == "service":
+                    p["service_level"] = True
+                    routeless.add(rid)
             p["summary"] = "; ".join(labels)
-            if p["service_level"]:
-                unknowns.append(dict(code="runtime_route_not_recorded", subject=p["relationship_refs"][-1]))
+        unknowns.extend(dict(code="runtime_route_not_recorded", subject=rid) for rid in sorted(routeless))
         affected = {}
         for p in paths:
             entry = affected.setdefault(p["consumer"], dict(
@@ -378,7 +403,7 @@ class GraphQuery:
                     affected=[affected[k] for k in sorted(affected)],
                     relationships={rid: seen_rels[rid] for rid in used},
                     evidence=[e for rid in used for e in self.evidence_records(rid)],
-                    unknowns=unknowns, sources=self.source_freshness())
+                    unknowns=unknowns, sources=self.source_freshness(), truncated=truncated)
 
     def summary(self):
         """Counters over visible data only."""

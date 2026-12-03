@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 
 from ..envelope import digest
-from ..http import ClientError, HttpClient, NotFound, segment
+from ..http import ClientError, HttpClient, NotFound, ProviderResponseError, segment
 
 
 def _invalid():
@@ -147,7 +147,7 @@ class BitbucketReadClient:
             if not isinstance(data, dict):
                 raise ValueError
             return data
-        except (ValueError, UnicodeError):
+        except (ValueError, ProviderResponseError):
             raise _invalid() from None
 
     def repository(self, slug: str) -> RepositoryInfo:

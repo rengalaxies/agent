@@ -15,7 +15,7 @@ import threading
 from typing import Callable
 
 from ..envelope import EventEnvelope, digest
-from ..http import ClientError, HttpClient, NotFound, segment
+from ..http import ClientError, HttpClient, NotFound, ProviderResponseError, segment
 from .base import (MAX_WEBHOOK_BYTES, Comment, Prepared, ResourceNotAllowed, Snapshot, WebhookRejected,
                    parse_marker, verify_hmac_sha256)
 
@@ -202,6 +202,12 @@ class GitHubConnector:
     # -- reads ------------------------------------------------------------
 
     def _snapshot(self, repository: str, pr: dict) -> Snapshot:
+        if (not isinstance(pr, dict) or not isinstance(pr.get("head"), dict)
+                or not isinstance(pr.get("base"), dict) or not isinstance(pr["head"].get("sha"), str)
+                or not isinstance(pr["base"].get("sha"), str) or not isinstance(pr["base"].get("ref"), str)
+                or not str(pr.get("number", "")).isascii() or not str(pr.get("number", "")).isdecimal()
+                or pr.get("state") not in ("open", "closed")):
+            raise ProviderResponseError("invalid_pull_request")
         head, base = pr["head"]["sha"], pr["base"]["sha"]
         if not (SHA_RE.match(head) and SHA_RE.match(base)):
             raise ClientError("invalid_sha_in_response")
@@ -268,6 +274,8 @@ class GitHubConnector:
                 prs = self._call("GET", f"{self._repo(repository)}/pulls",
                                  query={"state": "open", "sort": "updated", "direction": "desc",
                                         "per_page": 50, "page": page}).json()
+                if not isinstance(prs, list):
+                    raise ProviderResponseError("invalid_pull_request_listing")
                 for pr in prs:
                     snap = self._snapshot(repository, pr)
                     out.append((snap.resource_id, snap.version))
@@ -283,7 +291,10 @@ class GitHubConnector:
     # -- comments ---------------------------------------------------------
 
     def _comment(self, item: dict) -> Comment:
-        marker, body_digest, generation = parse_marker(item.get("body") or "")
+        if (not isinstance(item, dict) or "id" not in item or not isinstance(item.get("user"), dict)
+                or not isinstance(item["user"].get("login"), str) or not isinstance(item.get("body"), str)):
+            raise ProviderResponseError("invalid_comment")
+        marker, body_digest, generation = parse_marker(item["body"])
         return Comment(str(item["id"]), str((item.get("user") or {}).get("login") or ""), marker, body_digest,
                        generation)
 
@@ -293,6 +304,8 @@ class GitHubConnector:
         for page in range(1, MAX_COMMENT_PAGES + 1):
             items = self._call("GET", f"{self._repo(repository)}/issues/{segment(number)}/comments",
                                query={"per_page": 100, "page": page}).json()
+            if not isinstance(items, list):
+                raise ProviderResponseError("invalid_comment_listing")
             out.extend(self._comment(i) for i in items)
             if len(items) < 100:
                 break
@@ -312,7 +325,7 @@ class GitHubConnector:
         repository, number = self._parse_resource(rid)
         resp = self._call("POST", f"{self._repo(repository)}/issues/{segment(number)}/comments",
                           json_body={"body": to_markdown(doc, marker)})
-        return str(resp.json()["id"])
+        return resp.required_id()
 
     def update_comment(self, rid: str, comment_id: str, doc: dict, marker: str) -> None:
         repository, _ = self._parse_resource(rid)

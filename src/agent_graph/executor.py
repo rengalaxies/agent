@@ -173,7 +173,7 @@ class Investigation:
             affected=[dict(service=a["service"]["service"], owner_status=a["owner"]["status"],
                            teams=[t["team"] for t in a["owner"]["teams"]]) for a in impact["affected"]],
             relationships={k: compact_relationship(v) for k, v in impact["relationships"].items()},
-            unknowns=impact["unknowns"],
+            unknowns=impact["unknowns"], truncated=impact.get("truncated", False),
             sources=[dict(source_kind=x["source_kind"], source_id=x["source_id"], status=x["status"],
                           freshness=x["freshness"]["status"], reasons=x["freshness"]["reasons"])
                      for x in impact["sources"]]))

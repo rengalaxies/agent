@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import logging
 import os
 import threading
+import time
 
 from .analysis import NotWiredAnalyzer
 from .config import ServiceConfig, build, core_analyzer
@@ -31,15 +33,49 @@ def _service(args) -> tuple[Service, ServiceConfig]:
     return service, config
 
 
-def worker_loop(service: Service, reconcile_seconds: float, stop: threading.Event) -> None:
+class WorkerHealth:
+    """Monotonic progress marker shared by the HTTP and worker threads."""
+
+    def __init__(self, *, stale_after: float, clock=time.monotonic):
+        self._clock = clock
+        self._stale_after = stale_after
+        self._lock = threading.Lock()
+        self._last_progress: float | None = None
+        self._stopped = False
+
+    def progress(self) -> None:
+        with self._lock:
+            self._last_progress = self._clock()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+
+    def ready(self) -> bool:
+        with self._lock:
+            return (not self._stopped and self._last_progress is not None
+                    and self._clock() - self._last_progress <= self._stale_after)
+
+
+def worker_loop(service: Service, reconcile_seconds: float, stop: threading.Event,
+                health: WorkerHealth | None = None) -> None:
     service.recover()
     service.reconcile()
+    if health is not None:
+        health.progress()
     next_reconcile = service.store.clock() + reconcile_seconds
     while not stop.is_set():
         if service.store.clock() >= next_reconcile:
             service.reconcile()
+            if health is not None:
+                health.progress()
             next_reconcile = service.store.clock() + reconcile_seconds
-        if service.step() is None:
+            if stop.is_set():
+                break
+        outcome = service.step()
+        if health is not None:
+            health.progress()
+        if outcome is None:
             stop.wait(0.5)
 
 
@@ -97,15 +133,36 @@ def main(argv=None) -> int:
     from .api import create_app
 
     stop = threading.Event()
-    worker = threading.Thread(target=worker_loop, args=(service, config.reconcile_seconds, stop), daemon=True)
+    failed = threading.Event()
+    # A single reconcile/analysis may legitimately take minutes. This threshold
+    # bounds the readiness signal, not upstream request or analysis timeouts.
+    health = WorkerHealth(stale_after=900.0)
+    app = create_app(service, status_token=os.environ.get("AGENT_SERVICE_STATUS_TOKEN"),
+                     worker_ready=health.ready)
+    server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
+
+    def run_worker():
+        try:
+            worker_loop(service, config.reconcile_seconds, stop, health)
+        except BaseException as exc:
+            # Exception values may contain provider response data. Report only
+            # the class, then let the process supervisor recover durable work.
+            logging.getLogger(__name__).error("queue worker exited with %s", type(exc).__name__)
+        finally:
+            health.stop()
+            if not stop.is_set():
+                failed.set()
+                server.should_exit = True
+
+    worker = threading.Thread(target=run_worker, daemon=True, name="agent-service-worker")
     worker.start()
     try:
-        uvicorn.run(create_app(service, status_token=os.environ.get("AGENT_SERVICE_STATUS_TOKEN")),
-                    host=args.host, port=args.port, log_level="warning")
+        server.run()
     finally:
         stop.set()
+        health.stop()
         worker.join(timeout=30)
-    return 0
+    return 1 if failed.is_set() else 0
 
 
 if __name__ == "__main__":

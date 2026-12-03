@@ -18,7 +18,7 @@ import json
 import re
 
 from ..envelope import EventEnvelope, digest
-from ..http import ClientError, HttpClient, NotFound, segment
+from ..http import ClientError, HttpClient, NotFound, ProviderResponseError, segment
 from .base import (MAX_WEBHOOK_BYTES, Comment, Prepared, ResourceNotAllowed, Snapshot, WebhookRejected,
                    parse_marker, verify_hmac_sha256)
 
@@ -206,7 +206,7 @@ class JiraConnector:
                 query["nextPageToken"] = token
             try:
                 page = self._call("GET", "/rest/api/3/search/jql", query=query).json()
-            except (ValueError, UnicodeError):
+            except ProviderResponseError:
                 raise ClientError("reconcile_listing_invalid") from None
             if not isinstance(page, dict) or not isinstance(page.get("issues"), list) \
                     or type(page.get("isLast")) is not bool:
@@ -248,7 +248,11 @@ class JiraConnector:
     # -- comments ---------------------------------------------------------
 
     def _comment(self, item: dict) -> Comment:
-        marker, body_digest, generation = parse_marker(adf_text(item.get("body")))
+        if not isinstance(item, dict) or "id" not in item or "body" not in item:
+            raise ProviderResponseError("invalid_comment")
+        if not isinstance(item.get("author"), dict) or not isinstance(item["author"].get("accountId"), str):
+            raise ProviderResponseError("invalid_comment_author")
+        marker, body_digest, generation = parse_marker(adf_text(item["body"]))
         return Comment(str(item["id"]), str((item.get("author") or {}).get("accountId") or ""), marker,
                        body_digest, generation)
 
@@ -258,10 +262,14 @@ class JiraConnector:
         for _ in range(10):
             page = self._call("GET", f"/rest/api/3/issue/{segment(issue_id)}/comment",
                               query={"startAt": start, "maxResults": 100, "orderBy": "created"}).json()
-            items = page.get("comments", [])
+            if (not isinstance(page, dict) or not isinstance(page.get("comments"), list)
+                    or type(page.get("total")) is not int or page["total"] < start
+                    or page.get("startAt") != start or start + len(page["comments"]) > page["total"]):
+                raise ProviderResponseError("invalid_comment_listing")
+            items = page["comments"]
             out.extend(self._comment(i) for i in items)
             start += len(items)
-            if start >= int(page.get("total", 0)):
+            if start >= page["total"]:
                 break
             if not items:
                 raise ClientError("comment_listing_incomplete")
@@ -281,7 +289,7 @@ class JiraConnector:
         issue_id = self._issue_id(rid)
         resp = self._call("POST", f"/rest/api/3/issue/{segment(issue_id)}/comment",
                           json_body={"body": to_adf(doc, marker, comment_format=self.comment_format)})
-        return str(resp.json()["id"])
+        return resp.required_id()
 
     def update_comment(self, rid: str, comment_id: str, doc: dict, marker: str) -> None:
         issue_id = self._issue_id(rid)

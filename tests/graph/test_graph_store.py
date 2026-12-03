@@ -125,6 +125,55 @@ class RecomputeTests(StandCase):
         self.assertEqual((call["data"]["callsite"]["line"], call["data"]["callsite"]["symbol"]), (10, "load_day"))
         self.assertEqual(call["opened_version"], 1)
 
+    def test_incomplete_provider_retains_stale_edges_until_verified(self):
+        _, gs = self.open("graph")
+        gs.sync_code(self.base)
+        query = GraphQuery.for_policy(gs, self.policy())
+        call = query.relationship(self.rel(query, "reporting", "orders"))
+        declaration = next(r["id"] for r in query._rels.values()
+                           if r["kind"] == "declares" and r["target"] == call["target_id"])
+        router = git_stand.ORDERS_API.format(default=100, extra="").replace("FastAPI", "APIRouter")
+        add_branch(self.stand, "orders", "unsupported-router", {"api.py": router})
+        partial = self.context(self.graph, orders="unsupported-router")
+        self.assertIn("provider_route_unsupported", {g["code"] for g in partial["graph"]["gaps"]})
+        _, summary = gs.sync_code(partial)
+        self.assertEqual(summary["closed"], 0)
+        query = GraphQuery.for_policy(gs, self.policy())
+        for rid in (call["id"], declaration):
+            view = query.relationship(rid)
+            self.assertEqual(view["status"], "STALE")
+            self.assertIn("partial_coverage", view["freshness"]["reasons"])
+            self.assertFalse(view["history"])
+        gs.sync_code(self.base)
+        self.assertEqual(GraphQuery.for_policy(gs, self.policy()).relationship(call["id"])["status"], "ACTIVE")
+        gs.sync_code(self.context(self.graph, orders="removed"))
+        self.assertEqual(GraphQuery.for_policy(gs, self.policy()).relationship(call["id"])["status"], "RETRACTED")
+
+    def test_incomplete_consumer_does_not_make_unrelated_relationship_stale(self):
+        _, gs = self.open("graph")
+        gs.sync_code(self.base)
+        query = GraphQuery.for_policy(gs, self.policy())
+        reporting, archive = (self.rel(query, name, "orders") for name in ("reporting", "archive"))
+        add_branch(self.stand, "reporting", "incomplete-client", {"client.py": "def load_day(\n",
+                                                                   "requirements.md": git_stand.REPORTING_REQUIREMENTS})
+        partial = self.context(self.graph, reporting="incomplete-client")
+        self.assertIn("python_parse_error", {g["code"] for g in partial["graph"]["gaps"]})
+        gs.sync_code(partial)
+        query = GraphQuery.for_policy(gs, self.policy())
+        self.assertEqual(query.relationship(reporting)["status"], "STALE")
+        self.assertEqual(query.relationship(archive)["status"], "ACTIVE")
+
+    def test_unreadable_tree_root_does_not_retract_nested_dependencies(self):
+        _, gs = self.open("graph")
+        gs.sync_code(self.base)
+        query = GraphQuery.for_policy(gs, self.policy())
+        reporting = self.rel(query, "reporting", "orders")
+        add_branch(self.stand, "reporting", "tree-unavailable", {"requirements.md": git_stand.REPORTING_REQUIREMENTS})
+        partial = self.context(self.graph, reporting="tree-unavailable")
+        partial["graph"]["gaps"].append(dict(code="object_unavailable", repository="reporting", path=".", scope="tree"))
+        gs.sync_code(partial)
+        self.assertEqual(GraphQuery.for_policy(gs, self.policy()).relationship(reporting)["status"], "STALE")
+
     def test_deleted_code_is_retracted_with_history_not_erased(self):
         _, gs = self.open("graph")
         gs.sync_code(self.base)
@@ -266,6 +315,25 @@ class OwnershipTests(StandCase):
 
 
 class RecoveryTests(StandCase):
+    def test_unavailable_provider_marks_retained_calls_stale_only_while_unavailable(self):
+        store, gs = self.open()
+        maintainer = GraphMaintainer(Graph(self.policy(), store), gs)
+        maintainer.on_code_event(self.revisions())
+        repo = self.stand.repo("orders")
+        parked = repo.with_name("orders-parked")
+        repo.rename(parked)
+        try:
+            maintainer.reconcile(self.revisions())
+            query = GraphQuery.for_policy(gs, self.policy())
+            call = query.relationship(self.rel(query, "reporting", "orders"))
+            self.assertEqual(call["status"], "STALE")
+            self.assertIn("source_unavailable", call["freshness"]["reasons"])
+            self.assertEqual(query.relationship(self.rel(query, "audit", "billing"))["status"], "ACTIVE")
+        finally:
+            parked.rename(repo)
+        maintainer.reconcile(self.revisions())
+        self.assertEqual(GraphQuery.for_policy(gs, self.policy()).relationship(call["id"])["status"], "ACTIVE")
+
     def test_unavailable_repository_keeps_last_snapshot_stale_and_reconcile_resumes(self):
         store, gs = self.open()
         maintainer = GraphMaintainer(Graph(self.policy(), store), gs)

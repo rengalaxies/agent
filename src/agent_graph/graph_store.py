@@ -19,10 +19,19 @@ from pathlib import Path
 from pydantic import Field
 
 from .contracts import GraphError, Strict, canonical, digest, load_json
+from .discovery import CONSUMER_GAPS
 from .output_contracts import OperationEntity, ServiceEntity, TeamEntity, entity_id, normalize_route
 from .store import Store, scope_id
 
 UNAVAILABLE_GAPS = {"commit_unavailable", "source_unavailable", "directory_unreadable"}
+PROVIDER_GAPS = {"python_parse_error", "invalid_contract", "provider_route_unsupported", "openapi_ref_unsupported"}
+# A recognized call with no declared target is not evidence of an unreadable
+# callsite. Complete removal of the provider should still retract that edge.
+UNCERTAIN_CALL_GAPS = (CONSUMER_GAPS - {"unmapped_call"}) | {"python_parse_error"}
+PATH_GAPS = {"symlink_omitted", "lfs_pointer_omitted", "binary_omitted", "file_limit",
+             "not_regular_source", "source_unreadable", "sensitive_source", "invalid_source_path",
+             "object_unavailable"}
+TREE_GAPS = {"symlink_directory_omitted", "submodule_omitted"}
 OWNERSHIP_SOURCES = ("installation_mapping", "codeowners", "service_catalog")
 # Fields that change on every read and are not part of a canonical fact.
 VOLATILE = {"checked_at", "freshness"}
@@ -175,7 +184,7 @@ class GraphStore:
         self.db.execute("INSERT OR REPLACE INTO graph_sources VALUES(?,?,?,?,?,?,?,?)",
                         (scope, kind, id, status, checked, last, version, canonical(sorted(reasons))))
 
-    def _apply(self, scope, version, source_kind, expected, responsible, close_reason):
+    def _apply(self, scope, version, source_kind, expected, responsible, close_reason, deferred=None):
         """expected: [(relationship, basis_id, data, source_id, visibility)]."""
         summary = dict(opened=0, transferred=0, reopened=0, closed=0)
         checked = now_iso()
@@ -212,6 +221,14 @@ class GraphStore:
         for basis, row in rows.items():
             if basis in wanted or row[3] is not None or not responsible(row):
                 continue
+            if deferred is not None:
+                data = load_json(row[2])
+                if deferred(row[1], data):
+                    if not data.get("coverage_incomplete"):
+                        # Keep the timestamp of the last verified observation.
+                        data["coverage_incomplete"] = True
+                        self.db.execute("UPDATE graph_bases SET data=? WHERE id=?", (canonical(data), basis))
+                    continue
             reason, successor = close_reason(row, wanted)
             self.db.execute("UPDATE graph_bases SET closed_version=?,closed_reason=?,successor=?,checked_at=?"
                             " WHERE id=?", (version, reason, successor, checked, basis))
@@ -232,6 +249,41 @@ class GraphStore:
         expected = [(rel, basis, data, data["repository"], [data["repository"]])
                     for rel, basis, data in code_bases(context)]
         declared = {rel["id"] for rel, _, _, _, _ in expected if rel["kind"] == "declares"}
+        declared_targets = {entity_id(rel["target"]) for rel, _, _, _, _ in expected if rel["kind"] == "declares"}
+        partial_providers, partial_calls, partial_trees = set(), set(), set()
+        for gap in context["graph"]["gaps"]:
+            code = gap["code"]
+            source_id = gap.get("source_id") or gap.get("evidence", {}).get("source_id")
+            source = context["sources"].get(source_id, {})
+            repo = gap.get("repository") or source.get("repository")
+            path = gap.get("path") or source.get("path")
+            if not repo:
+                continue
+            tree_gap = code in TREE_GAPS or gap.get("scope") == "tree"
+            if ((code in PROVIDER_GAPS) or (code in PATH_GAPS and path and path.endswith((".py", ".json")))
+                    or tree_gap):
+                partial_providers.add(repo)
+            if path and code in (UNCERTAIN_CALL_GAPS | PATH_GAPS):
+                partial_calls.add((repo, path))
+            if tree_gap:
+                partial_trees.add((repo, "" if path in (None, ".") else path))
+
+        def deferred(relationship, data):
+            repo, path = data["repository"], data["path"]
+            if data["kind"] == "declares":
+                return repo in partial_providers
+            if (repo, path) in partial_calls or any(
+                root == repo and (not prefix or path.startswith(prefix.rstrip("/") + "/"))
+                for root, prefix in partial_trees
+            ):
+                return True
+            if not partial_providers.intersection(data.get("provider_repositories", [])):
+                return False
+            # If the target remains declared, a complete consumer scan still
+            # proves that this particular callsite has gone away.
+            target = self.db.execute("SELECT target FROM graph_relationships WHERE id=?",
+                                     (relationship,)).fetchone()[0]
+            return target not in declared_targets
 
         def responsible(row):
             data = load_json(row[2])
@@ -260,10 +312,12 @@ class GraphStore:
 
         with self.store.transaction():
             version = self._version(scope, trigger, "code", ",".join(sorted(read | failed)))
-            summary = self._apply(scope, version, "code", expected, responsible, close_reason)
+            summary = self._apply(scope, version, "code", expected, responsible, close_reason, deferred)
             for snap in snapshots:
                 repo = snap["repository"]
-                self._source(scope, "code", repo, "UNAVAILABLE" if repo in failed else "OK",
+                partial = repo in partial_providers or any(r == repo for r, _ in partial_calls)
+                status = "UNAVAILABLE" if repo in failed else "PARTIAL" if partial else "OK"
+                self._source(scope, "code", repo, status,
                              snap.get("commit") or "worktree",
                              ["source_unavailable"] if repo in failed else
                              ["worktree_not_reproducible"] if snap.get("mode") == "WORKTREE" else [])

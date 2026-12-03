@@ -1,6 +1,10 @@
 """Provider and analysis failures: bounded retries, visible connection problems, no floods."""
 
+from dataclasses import replace
 import unittest
+from unittest.mock import patch
+
+from agent_service.http import Response
 
 from tests.service.helpers import HEAD1, HEAD2, REPO, ServiceCase, orders_result
 from agent_service.stands import Fault
@@ -70,6 +74,69 @@ class ServerErrorTest(ServiceCase):
         self.drain()
         self.assertEqual(len(self.pr_comments()), 1)
         self.assertEqual(self.service.store.intents(RID)[0]["state"], "DELIVERED")
+
+
+class ResponseRecoveryTest(ServiceCase):
+    def test_success_without_read_receipt_keeps_event_retryable(self):
+        client = self.service.connectors["github"].client
+        send = client.request
+
+        def early_receipt(method, path, **kwargs):
+            if path.endswith("/pulls/7"):
+                return Response(200, {}, b"temporary non-JSON response")
+            return send(method, path, **kwargs)
+
+        self.deliver_github(self.pr_payload(HEAD1, action="opened"))
+        with patch.object(client, "request", side_effect=early_receipt):
+            self.service.run_until_idle()
+        self.assertEqual(self.service.store.status()["events"], {"RECEIVED": 1})
+        self.drain()
+        self.assertEqual(len(self.pr_comments()), 1)
+
+    def test_applied_comment_with_unreadable_receipt_is_recovered_without_second_post(self):
+        client = self.service.connectors["github"].client
+        send = client.request
+
+        def missing_receipt(method, path, **kwargs):
+            result = send(method, path, **kwargs)
+            if method == "POST" and path == POST_COMMENT:
+                return replace(result, body=b"{}")
+            return result
+
+        self.deliver_github(self.pr_payload(HEAD1, action="opened"))
+        with patch.object(client, "request", side_effect=missing_receipt):
+            self.service.run_until_idle()
+        [intent] = self.service.store.intents(RID)
+        self.assertEqual((intent["state"], intent["reason"]), ("UNKNOWN", "outcome_unknown"))
+        self.assertEqual(len(self.pr_comments()), 1)
+        self.drain()
+        self.assertEqual(self.github.count("POST", POST_COMMENT), 1)
+        self.assertEqual(self.service.store.intents(RID)[0]["state"], "DELIVERED")
+
+
+    def test_unreadable_comment_listing_cannot_authorize_retrying_an_applied_write(self):
+        self.github.faults.append(Fault("POST", POST_COMMENT, drop="after"))
+        self.deliver_github(self.pr_payload(HEAD1, action="opened"))
+        self.service.run_until_idle()
+        [before] = self.service.store.intents(RID)
+        self.assertEqual(before["state"], "UNKNOWN")
+        self.clock.advance(max(before["not_before"] - self.clock(), self.service.store.limits.create_settle_seconds) + 1)
+        client = self.service.connectors["github"].client
+        send = client.request
+
+        def ambiguous_listing(method, path, **kwargs):
+            if method == "GET" and path == POST_COMMENT:
+                return Response(200, {}, b"{}")
+            return send(method, path, **kwargs)
+
+        with patch.object(client, "request", side_effect=ambiguous_listing) as request:
+            self.service.run_until_idle()
+        self.assertIn(("GET", POST_COMMENT), [c.args for c in request.call_args_list])
+        self.assertEqual(self.service.store.intents(RID)[0]["state"], "UNKNOWN")
+        self.assertEqual(self.github.count("POST", POST_COMMENT), 1)
+        self.drain()
+        self.assertEqual(self.service.store.intents(RID)[0]["state"], "DELIVERED")
+        self.assertEqual(len(self.pr_comments()), 1)
 
 
 class AuthTest(ServiceCase):

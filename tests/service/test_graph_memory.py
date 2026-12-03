@@ -140,6 +140,20 @@ class MainLineMemoryTest(GraphCase):
         self.assertGreater(self.bench.analyzer.query().version, version)
         self.assertEqual(result["reanalysed"], 0)
 
+    def test_incomplete_orders_declaration_does_not_publish_stale_edges_as_facts(self):
+        from tests.graph.test_graph_store import add_branch
+        from agent_service.smoke import load_stand_module
+
+        self.jira_comment()
+        router = load_stand_module().ORDERS_API.format(default=100, extra="").replace("FastAPI", "APIRouter")
+        branch = add_branch(self.bench.stand, "orders", "unsupported-router", {"api.py": router})
+        self.bench.github.branches[("acme/orders", "main")] = branch
+        self.jira_comment("Orders: уменьшить размер страницы до 20")
+        result = self.jira_result()
+        self.assertEqual(result["status"], "PARTIAL")
+        self.assertFalse(any(c["kind"] == "fact" for c in result["claims"]))
+        self.assertEqual({a["service"]["service"] for a in result["affected"]}, {"reporting", "archive"})
+
     def test_pr_head_never_becomes_graph_memory(self):
         self.bench.push("pr-7")
         self.bench.drain()

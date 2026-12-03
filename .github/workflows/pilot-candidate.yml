@@ -8,6 +8,8 @@ on:
       - 'tests/graph/candidate*'
       - 'tests/graph/test_candidate*'
       - 'tools/pilot_candidate/**'
+      - 'tools/agent_service/box/**'
+      - 'infra/agent_service/**'
       - '.github/workflows/pilot-candidate.yml'
   workflow_dispatch:
 permissions:
@@ -48,9 +50,6 @@ jobs:
               assert all(x['status'] == 'PASS' for x in boundaries)
           else:
               print('::notice::BASELINE: known main defects remain; this green workflow does not qualify the combined candidate')
-          Path('work/candidate/qualification.json').write_text(json.dumps(dict(
-              profile=PROFILE, matrix=matrix['status'], integration=integration,
-              release='PENDING_APPROVAL', model='OFF', participant='NOT_RUN', vm='NOT_RUN', external='NOT_RUN')))
           PY
       - name: Actual old/new processes, partial reanalysis, rollback and re-upgrade
         run: |
@@ -63,17 +62,29 @@ jobs:
           fi
       - name: Reproducible unpublished candidate, manifest and checksum
         run: |
-          PROFILE=$(python -c 'import agent_graph; print(agent_graph.PROFILE)')
-          if [ "$PROFILE" != http-requests-4 ]; then
-            python -m pip download --only-binary=:all: --require-hashes -r infra/agent_service/requirements.lock --dest work/candidate/wheels
-            python tools/agent_service/box/release.py build --commit HEAD --wheelhouse work/candidate/wheels --output work/candidate/A > work/candidate/build.json
-            python tools/agent_service/box/release.py build --commit HEAD --wheelhouse work/candidate/wheels --output work/candidate/B > /dev/null
-            cmp work/candidate/A/*.tar.gz work/candidate/B/*.tar.gz
-            (cd work/candidate/A && sha256sum -c ./*.sha256)
-            mkdir -p work/candidate/extracted
-            tar -xzf work/candidate/A/*.tar.gz -C work/candidate/extracted
-            python tools/agent_service/box/release.py verify work/candidate/extracted/agent-service-* > work/candidate/verify.json
-          fi
+          python -m pip install --require-hashes -r infra/agent_service/requirements.lock
+          python -m pip download --only-binary=:all: --require-hashes -r infra/agent_service/requirements.lock --dest work/candidate/wheels
+          python tools/agent_service/box/release.py build --commit HEAD --wheelhouse work/candidate/wheels --output work/candidate/A > work/candidate/build.json
+          python tools/agent_service/box/release.py build --commit HEAD --wheelhouse work/candidate/wheels --output work/candidate/B > /dev/null
+          cmp work/candidate/A/*.tar.gz work/candidate/B/*.tar.gz
+          (cd work/candidate/A && sha256sum -c ./*.sha256)
+      - name: Smoke the built archive on loopback
+        run: bash tools/agent_service/box/qualify_archive.sh work/candidate/A/*.tar.gz "$(git rev-parse HEAD)" work/candidate/verify.json
+      - name: Record candidate qualification
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from agent_graph import PROFILE
+
+          root = Path("work/candidate")
+          matrix = json.loads((root / "matrix/observations.json").read_text())
+          smoke = json.loads((root / "verify.json").read_text())
+          (root / "qualification.json").write_text(json.dumps(dict(
+              profile=PROFILE, matrix=matrix["status"], integration=PROFILE != "http-requests-4",
+              artifact_smoke=smoke, release="PENDING_APPROVAL", model="OFF",
+              participant="NOT_RUN", vm="NOT_RUN", external="NOT_RUN")))
+          PY
       - name: Safe evidence only; no binary release, connections or private state
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

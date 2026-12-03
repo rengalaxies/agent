@@ -62,6 +62,10 @@ class TransportError(ConnectorError):
     retryable = True
 
 
+class ProviderResponseError(TransportError):
+    """A successful HTTP status with an unreadable payload or receipt."""
+
+
 @dataclass(frozen=True)
 class Response:
     status: int
@@ -69,7 +73,19 @@ class Response:
     body: bytes
 
     def json(self):
-        return json.loads(self.body.decode("utf-8"))
+        try:
+            return json.loads(self.body.decode("utf-8"))
+        except (ValueError, UnicodeError, RecursionError):
+            raise ProviderResponseError("invalid_json", status=self.status) from None
+
+    def required_id(self) -> str:
+        payload = self.json()
+        identifier = payload.get("id") if isinstance(payload, dict) else None
+        if type(identifier) is int:
+            identifier = str(identifier)
+        if not isinstance(identifier, str) or not identifier or not identifier.isascii() or not identifier.isdecimal():
+            raise ProviderResponseError("invalid_receipt", status=self.status)
+        return identifier
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

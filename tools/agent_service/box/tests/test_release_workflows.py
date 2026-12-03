@@ -1,0 +1,36 @@
+"""Release/promotion boundaries for the offline qualification CI."""
+from pathlib import Path
+import unittest
+
+import yaml
+
+
+WORKFLOWS = Path(__file__).resolve().parents[4] / ".github" / "workflows"
+
+
+def workflow(name):
+    return yaml.load((WORKFLOWS / name).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+
+class ReleaseWorkflowTest(unittest.TestCase):
+    def test_publish_depends_on_read_only_artifact_smoke(self):
+        definition = workflow("agent-service-release.yml")
+        self.assertEqual(definition["permissions"], {"contents": "read"})
+        jobs = definition["jobs"]
+        self.assertIn("qualify", jobs)
+        qualify = jobs["qualify"]
+        self.assertNotIn("permissions", qualify)
+        self.assertNotIn("GH_TOKEN", str(qualify))
+        self.assertEqual(jobs["release"]["needs"], "qualify")
+        self.assertEqual(jobs["release"]["permissions"], {"contents": "write"})
+        self.assertEqual(jobs["install-published"]["needs"], "release")
+        self.assertEqual(jobs["recovery-published"]["needs"], "release")
+        steps = [step.get("name") for step in qualify["steps"]]
+        self.assertLess(steps.index("Smoke the built archive on loopback"),
+                        steps.index("Pass qualified bytes to publication"))
+
+    def test_candidate_smoke_precedes_positive_qualification_evidence(self):
+        steps = workflow("pilot-candidate.yml")["jobs"]["qualify"]["steps"]
+        names = [step.get("name") for step in steps]
+        self.assertLess(names.index("Smoke the built archive on loopback"),
+                        names.index("Record candidate qualification"))

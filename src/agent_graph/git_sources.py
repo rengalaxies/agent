@@ -206,7 +206,7 @@ class GitReader:
                 prefix, oid = stack.pop()
                 data = objects.contents(oid, "tree")
                 if data is None:
-                    gaps.append(dict(code="object_unavailable", repository=repository, path=prefix or "."))
+                    gaps.append(dict(code="object_unavailable", repository=repository, path=prefix or ".", scope="tree"))
                     continue
                 for mode, raw_name, child in sorted(self._entries(data), key=lambda e: e[1]):
                     visited += 1
@@ -218,7 +218,7 @@ class GitReader:
                         name = None
                     if (not name or name in (".", "..") or any(c in name for c in "/\\\0")
                             or name.lower() == ".git"):
-                        gaps.append(dict(code="invalid_source_path", repository=repository, path=prefix or "."))
+                        gaps.append(dict(code="invalid_source_path", repository=repository, path=prefix or ".", scope="tree"))
                         continue
                     path = prefix + name
                     if mode == "40000":
