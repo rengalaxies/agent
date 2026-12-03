@@ -59,3 +59,6 @@ ImpactMap помогает вывести старый API из эксплуат
 [README до переименования](docs/archive/README-before-impactmap-2026-11-27.md) сохраняет команды запуска, структуру исследования и прежние результаты. Это датированная документация, а не действующее продуктовое предложение. Лицензия коммерческого продукта также не задаёт автоматически лицензию исходного кода репозитория.
 
 **Дополнение 3 декабря:** [репетиция и стоп-условия](docs/product/pilot/PILOT-REHEARSAL-2026-12-03.md). Простой контроль по endpoint и хосту совпал с ImpactMap на четырёх авторских случаях. Независимое сравнение, внешний пилот и экономика покупателя не подтверждены.
+
+
+[Offline rollout-scope guard: independently pinned inventory and exact test coverage](docs/product/pilot/ROLLOUT-SCOPE-GUARD.md). This is a candidate example, not live integration.
