@@ -26,5 +26,9 @@ class PayoutCutoverDemoTest(unittest.TestCase):
         self.assertEqual(report["pr"]["stages"][0]["findings"][0]["repository"], "partner-statements")
         self.assertEqual(report["pr"]["stages"][0]["owners"], {"partner-statements": ["partner-platform"]})
         self.assertEqual(report["pr"]["stages"][1]["consumers"], [])
+        automatic = report["pr"]["automatic_refresh"]
+        self.assertEqual(automatic["consumers"], [])
+        self.assertEqual(automatic["comment_id"], report["pr"]["stages"][0]["comment_id"])
+        self.assertGreater(automatic["generation"], report["pr"]["stages"][0]["generation"])
         self.assertFalse(report["release_approved"])
         self.assertTrue(all(not stage["checks_executed"] for stage in report["pr"]["stages"]))

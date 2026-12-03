@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "impactmap-sdk"
+version = "0.1.0"
+description = "Local, read-only evidence handoff from ImpactMap to a release reviewer or agent"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["pydantic>=2.10,<3"]
+
+[project.scripts]
+impactmap-review = "impactmap_sdk.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

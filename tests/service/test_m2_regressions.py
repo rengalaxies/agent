@@ -125,7 +125,7 @@ class M2RegressionTest(ServiceCase):
             start = query["startAt"]
             return response({"comments": [
                 {"id": i, "body": "human", "author": {"accountId": "human"}}
-                for i in range(start, start + 100)], "startAt": start, "total": 1001})
+                for i in range(start + 1, start + 101)], "startAt": start, "total": 1001})
 
         with patch.object(connector, "_call", side_effect=page) as request:
             with self.assertRaisesRegex(ClientError, "comment_listing_incomplete"):

@@ -40,9 +40,9 @@ from . import config as box_config
 from . import release as rel
 from . import state as box_state
 from . import recovery
-from .layout import SERVICE_USER, Layout, is_root, venv_python
+from .layout import SERVICE_USER, UNIT, Layout, is_root, venv_python
 from .messages import explain
-from .supervisor import box_command, choose
+from .supervisor import Systemd, box_command, choose
 
 # "backup" runs only when the install replaces another active release, before anything of the new one runs.
 PHASES = ("validate", "release", "backup", "configure", "mirrors", "probes", "graph", "start", "smoke", "report")
@@ -686,6 +686,51 @@ class Box:
             return "не удался: " + "; ".join(exc.problems)
         return r["mode"] + ("" if r["process_ready"] else ", но процесс не готов: " + ", ".join(r["problems"]))
 
+    def target_preserves_create_guard(self, manifest: dict) -> bool:
+        """Positive proof, not a version heuristic. Older/unknown binaries do not get credit."""
+        # Strict mode is selected by each backend, not by Publisher alone.
+        required = ("publisher.py", "queue.py", "config.py", "connectors/jira.py",
+                    "connectors/bitbucket_jira.py", "connectors/bitbucket_kaiten.py", "connectors/kaiten.py")
+        own = self.manifest.get("files", {})
+        target = manifest.get("files", {})
+        for item in required:
+            path = f"app/src/agent_service/{item}"
+            if not own.get(path) or own[path] != target.get(path):
+                return False
+        return True
+
+    def rollback_publication_check(self, state: Path, configs: list[Path], *, stopped: bool):
+        try:
+            if not box_state.unresolved_create(state):
+                return
+        except box_state.BackupError as exc:
+            reason = exc.code
+        else:
+            if configs and all(box_state.publication_mode(p) == "dry_run" for p in configs):
+                return
+            reason = "unresolved_live_create"
+        stop_note = " Worker оставлен остановленным; целевой релиз не запущен." if stopped else ""
+        raise Failed([f"{reason}: откат удержан, чтобы не потерять запись о возможном создании комментария. "
+                      "Сверьте публикацию на текущем проверенном writer; запись не очищайте." + stop_note])
+
+    def stop_for_rollback(self):
+        try:
+            if isinstance(self.supervisor, Systemd):
+                # Best-effort status helpers turn transport errors into absent
+                # state. Require affirmative systemctl results for a handoff.
+                self.supervisor._ctl("stop", UNIT)
+                raw = self.supervisor._ctl("show", "-p", "ActiveState", "-p", "MainPID", UNIT)
+                values = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+                stopped = values.get("MainPID") == "0" and values.get("ActiveState") in ("inactive", "failed")
+            else:
+                self.supervisor.stop()
+                stopped = not self.supervisor.active() and self.supervisor.pid() is None
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            stopped = False
+        if not stopped:
+            raise Failed(["rollback_writer_not_stopped: текущий worker не подтвердил остановку; "
+                          "целевой релиз не запущен."])
+
     def rollback(self, cfg: box_config.BoxConfig, target_name: str | None, *, backup_name: str | None = None) -> dict:
         L = self.layout
         journal = self.journal()
@@ -714,13 +759,24 @@ class Box:
         if pending and backup_name and pending.get("backup") != backup_name:
             raise Failed(["recovery_unfinished: сначала повторите исходный restore или rollback --abort."])
         result = {"from": active, "to": target_name, "schemas_on_disk": disk}
+        writer = ((identity or {}).get("writer") or {}).get("name")
+        current_configs = [L.bindings(name) / "service.json" for name in sorted({n for n in (writer, active) if n})]
+        target_config_path = L.bindings(target_name) / "service.json"
+        guard_known = self.target_preserves_create_guard(manifest)
         if ok and semantic_ok and backup_name is None and (not pending or pending.get("mode") == "release_only"):
             try:
                 target_config = (L.bindings(target_name) / "box.yaml").read_bytes()
             except OSError:
                 raise Failed(["target_configuration_missing: нет owner config целевого релиза; "
                               "нужен matching backup/config."]) from None
-            self.supervisor.stop()
+            # The checked target has the same durable guard only in live mode.
+            # A simulated publisher cannot settle a previously-live write.
+            keep_guard = guard_known and box_state.publication_mode(target_config_path) == "live"
+            if not keep_guard:
+                self.rollback_publication_check(L.state, current_configs, stopped=False)
+            self.stop_for_rollback()
+            if not keep_guard:
+                self.rollback_publication_check(L.state, current_configs, stopped=True)
             result["mode"] = "release_only"  # state stays: no event or comment after the update is lost
             pending = pending or {"target": recovery.record(manifest, manifest_sha), "backup": None,
                                   "safety_backup": None, "mode": "release_only"}
@@ -741,7 +797,15 @@ class Box:
             try:
                 meta = box_state.verify(L, backup)
                 recovery.verify_backup(L, meta, manifest, manifest_sha)
-                self.supervisor.stop()
+                backup_root = L.backups / backup
+                backup_config = backup_root / "config/service.json"
+                # Even a clean backup must not discard a possible external write
+                # made after it. A retained safety copy is not used by the target writer.
+                self.rollback_publication_check(L.state, current_configs, stopped=False)
+                if not (guard_known and box_state.publication_mode(backup_config) == "live"):
+                    self.rollback_publication_check(backup_root / "state", [backup_config], stopped=False)
+                self.stop_for_rollback()
+                self.rollback_publication_check(L.state, current_configs, stopped=True)
                 safety = ({"name": pending["safety_backup"]} if pending else
                           box_state.create(L, label="pre-rollback", release=journal.get("active")))
                 pending = {**(pending or {}), "target": recovery.record(manifest, manifest_sha), "backup": backup,

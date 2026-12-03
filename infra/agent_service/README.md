@@ -197,3 +197,29 @@ stop/restart policy and HTTPS/networking if needed. Its HTTP listener is loopbac
    manually managed state requires a separately reviewed migration. `--fixture` is for
    test-only HTTP loopback with **both** providers pointed at synthetic local stands; do not
    use it with real trackers. Shutdown, backups, and rollback remain operator-managed.
+
+#### Rollback while a comment creation is unresolved
+
+The current Box manager checks for durable unresolved Jira/Bitbucket tracker create
+attempts before switching releases. It repeats the check after the writer is stopped
+and before changing the active release or restoring a backup. A clean backup from
+before an ambiguous external write does **not** make it safe to discard current
+evidence. Box also checks the target backup for unresolved live writes if the target
+binary's guard cannot be verified. Confirmed dry-run-only state does not block this
+check. A release-only switch preserves that evidence only when both the target's
+live mode and its strict publisher/backend code match the verified manager.
+
+`unresolved_live_create` means the saved evidence must be kept. Inspect and reconcile
+the original comment through the current guarded writer before retrying; do not
+delete queue rows or assume a timeout or empty listing proves the create failed.
+If the uncertainty appears only while the writer is stopping, Box leaves the
+worker stopped and does not switch releases. Restart the previously verified
+writer using the normal supervised recovery procedure after confirming its identity.
+Do not run the older archive's installer or manually bypass the current Box manager.
+
+This guard covers Box-managed rollback/restore (including automatic rollback when
+it reaches the same path), not standalone Kaiten process swaps or standalone state
+restores. For standalone use, keep the current guarded binary until any outstanding
+live create is reconciled, preserve the matching queue/manifest backup, and do not
+promote dry-run state into live. Bootstrapping an older binary by hand bypasses this
+guard; no production downgrade or real tracker reconciliation is implied.

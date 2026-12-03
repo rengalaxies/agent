@@ -1,0 +1,374 @@
+{
+  "schema": "agent-graph-output",
+  "schema_version": "2.2",
+  "kind": "analysis_result",
+  "profile": "http-requests-7",
+  "code_version": "payout-sdk-demo",
+  "constitution_version": "agent-service-v1.0:100bcad3db9c",
+  "installation_id": "payout-demo",
+  "environment": "synthetic",
+  "request_id": "payout-sdk-demo",
+  "event_id": "payout-sdk-demo-opened",
+  "resource_version": "pr:a617e9a660f08b3b252d9ceb0ab49946",
+  "correlation_id": "payout-sdk-demo",
+  "trigger_kind": "pr",
+  "snapshots": [
+    {
+      "repository": "payouts",
+      "mode": "GIT_COMMIT",
+      "commit": "60e23b58e03e911f71b004a845fe249759df80ec",
+      "tree": "1bad84e402fb907b520f2cd7d228e857bc631775",
+      "role": "base"
+    },
+    {
+      "repository": "payouts",
+      "mode": "GIT_COMMIT",
+      "commit": "24ec2e4ca574ffe2af2582abb2f0ec7f71bc31da",
+      "tree": "516b1f6b08323ba0024ee8fafb4112e2c1d1af55",
+      "role": "head"
+    },
+    {
+      "repository": "finance-recon",
+      "mode": "GIT_COMMIT",
+      "commit": "2dfb6c3feee18b9c786b7717126f902ad55e93ce",
+      "tree": "faef7fe066ed7235366b68aabd4cf3752a015e47",
+      "role": "consumer"
+    },
+    {
+      "repository": "partner-statements",
+      "mode": "GIT_COMMIT",
+      "commit": "446f4ec388305f3f2f58adcc2e9aa3089700ff5c",
+      "tree": "ffb6c1f64f686ce581da3847c4eec5d03df57cdd",
+      "role": "consumer"
+    },
+    {
+      "repository": "payout-monitor",
+      "mode": "GIT_COMMIT",
+      "commit": "0446ad467263f28fb744ced7f279a45d43ca35dc",
+      "tree": "faef7fe066ed7235366b68aabd4cf3752a015e47",
+      "role": "consumer"
+    }
+  ],
+  "graph_version": "graph-2",
+  "status": "USEFUL",
+  "reason_code": "impact_found_within_profile",
+  "superseded_by": null,
+  "usefulness_confirmed": false,
+  "summary": "1 consumer(s) of the changed operation(s); 1 with a classified risk. Static profile; tests not executed.",
+  "affected": [
+    {
+      "service": {
+        "kind": "service",
+        "installation_id": "payout-demo",
+        "environment": "synthetic",
+        "service": "partner-statements"
+      },
+      "owner": {
+        "status": "KNOWN",
+        "teams": [
+          {
+            "kind": "team",
+            "installation_id": "payout-demo",
+            "team": "partner-platform"
+          }
+        ],
+        "source": "installation_mapping",
+        "source_version": "demo-v1",
+        "checked_at": "2026-12-03T16:03:30.801303Z"
+      },
+      "relationship_refs": [
+        "rel:1e86782e33ad7a0383c38b3ff6430fc3c93d4924"
+      ]
+    }
+  ],
+  "impact_paths": [
+    {
+      "relationship_refs": [
+        "rel:1e86782e33ad7a0383c38b3ff6430fc3c93d4924"
+      ],
+      "summary": "partner-statements -> payouts GET /v1/payouts/export"
+    }
+  ],
+  "checks": [
+    {
+      "consumer": {
+        "kind": "service",
+        "installation_id": "payout-demo",
+        "environment": "synthetic",
+        "service": "partner-statements"
+      },
+      "text": "Exercise the changed operation against this consumer's independent expectations",
+      "claim_refs": [
+        "claim:9d3ddc0e035b0d2ff805f3c071cbc57093924599",
+        "claim:859b905413fc9d3a53abaf6e2ebbcb150d429107"
+      ]
+    }
+  ],
+  "claims": [
+    {
+      "id": "claim:859b905413fc9d3a53abaf6e2ebbcb150d429107",
+      "kind": "fact",
+      "statement": "partner-statements calls GET /v1/payouts/export of payouts at client.py:4; observed usage SINGLE_REQUEST_OBSERVED.",
+      "evidence_refs": [
+        "ev:1c70b0d3ef8fc495287ae57fd734700385000f3b",
+        "ev:5c140188b0ba86f8385e35106be849d8b9dee7e7",
+        "ev:bc1c5a3660b9dbe8bf7906b3b2eaf91f4f3a3cac"
+      ],
+      "applicability": "Pinned snapshots only; static profile http-requests-7.",
+      "uncertainty": "LOW",
+      "unknowns": [],
+      "subject": null
+    },
+    {
+      "id": "claim:9d3ddc0e035b0d2ff805f3c071cbc57093924599",
+      "kind": "hypothesis",
+      "statement": "OPERATION_REMOVED: If the changed declaration governs this call.",
+      "evidence_refs": [
+        "ev:1c70b0d3ef8fc495287ae57fd734700385000f3b",
+        "ev:5c140188b0ba86f8385e35106be849d8b9dee7e7"
+      ],
+      "applicability": "Pinned snapshots only; static profile http-requests-7.",
+      "uncertainty": "MEDIUM",
+      "unknowns": [
+        "helper_semantics_unknown",
+        "requirement_unknown"
+      ],
+      "subject": null
+    }
+  ],
+  "deltas": [
+    {
+      "operation": {
+        "kind": "operation",
+        "installation_id": "payout-demo",
+        "environment": "synthetic",
+        "service": "payouts",
+        "method": "GET",
+        "route": "/v1/payouts/export"
+      },
+      "code": "OPERATION_REMOVED",
+      "before": null,
+      "after": null,
+      "evidence_refs": [
+        "ev:5c140188b0ba86f8385e35106be849d8b9dee7e7"
+      ]
+    }
+  ],
+  "findings": [
+    {
+      "code": "OPERATION_REMOVED",
+      "consumer": {
+        "kind": "service",
+        "installation_id": "payout-demo",
+        "environment": "synthetic",
+        "service": "partner-statements"
+      },
+      "usage": "SINGLE_REQUEST_OBSERVED",
+      "callsite": {
+        "kind": "callsite",
+        "installation_id": "payout-demo",
+        "environment": "synthetic",
+        "service": "partner-statements",
+        "repository": "partner-statements",
+        "path": "client.py",
+        "line": 4
+      },
+      "dependency_freshness": "STALE",
+      "evidence_refs": [
+        "ev:1c70b0d3ef8fc495287ae57fd734700385000f3b"
+      ],
+      "requirement_ids": [],
+      "test_executed": false,
+      "compatibility_confirmed": false
+    }
+  ],
+  "gaps": [
+    {
+      "code": "unmapped_call",
+      "repository": "partner-statements",
+      "path": "client.py",
+      "evidence_refs": []
+    }
+  ],
+  "unknowns": [
+    {
+      "code": "requirement_unknown",
+      "subject": "partner-statements"
+    }
+  ],
+  "source_freshness": [
+    {
+      "source_kind": "git",
+      "source_id": "payouts",
+      "freshness": {
+        "status": "CURRENT",
+        "checked_at": "2026-12-03T16:03:30.801303Z",
+        "reasons": [],
+        "valid_from": null,
+        "valid_until": null
+      }
+    },
+    {
+      "source_kind": "git",
+      "source_id": "finance-recon",
+      "freshness": {
+        "status": "CURRENT",
+        "checked_at": "2026-12-03T16:03:30.801303Z",
+        "reasons": [],
+        "valid_from": null,
+        "valid_until": null
+      }
+    },
+    {
+      "source_kind": "git",
+      "source_id": "partner-statements",
+      "freshness": {
+        "status": "CURRENT",
+        "checked_at": "2026-12-03T16:03:30.801303Z",
+        "reasons": [],
+        "valid_from": null,
+        "valid_until": null
+      }
+    },
+    {
+      "source_kind": "git",
+      "source_id": "payout-monitor",
+      "freshness": {
+        "status": "CURRENT",
+        "checked_at": "2026-12-03T16:03:30.801303Z",
+        "reasons": [],
+        "valid_from": null,
+        "valid_until": null
+      }
+    }
+  ],
+  "evidence": [
+    {
+      "id": "ev:5c140188b0ba86f8385e35106be849d8b9dee7e7",
+      "provenance": "AUTHENTIC",
+      "sufficiency": "SUPPORTED_WITHIN_PROFILE",
+      "freshness": {
+        "status": "CURRENT",
+        "checked_at": "2026-12-03T16:03:30.801303Z",
+        "reasons": [],
+        "valid_from": null,
+        "valid_until": null
+      },
+      "visibility": [
+        "payouts"
+      ],
+      "origin": "code",
+      "snapshot": "GIT_COMMIT",
+      "repository": "payouts",
+      "commit": "60e23b58e03e911f71b004a845fe249759df80ec",
+      "blob": "c2fe4b5471c6db1ee98b2eda358e6fc7aca88402",
+      "content_sha256": "0298222ed5cb7f3274e12b7109193a8bcc02265802bad033a8c616f25f83120e",
+      "path": "api.py",
+      "start_line": 6,
+      "end_line": 7
+    },
+    {
+      "id": "ev:1c70b0d3ef8fc495287ae57fd734700385000f3b",
+      "provenance": "AUTHENTIC",
+      "sufficiency": "SUPPORTED_WITHIN_PROFILE",
+      "freshness": {
+        "status": "CURRENT",
+        "checked_at": "2026-12-03T16:03:30.801303Z",
+        "reasons": [],
+        "valid_from": null,
+        "valid_until": null
+      },
+      "visibility": [
+        "partner-statements"
+      ],
+      "origin": "code",
+      "snapshot": "GIT_COMMIT",
+      "repository": "partner-statements",
+      "commit": "446f4ec388305f3f2f58adcc2e9aa3089700ff5c",
+      "blob": "87e1f86debda08035560206e8b59353648e75bbf",
+      "content_sha256": "ff377633575749ba4fec37a66528b464528ccde471bb94f2813af98146a12e55",
+      "path": "client.py",
+      "start_line": 4,
+      "end_line": 4
+    },
+    {
+      "id": "ev:bc1c5a3660b9dbe8bf7906b3b2eaf91f4f3a3cac",
+      "provenance": "AUTHENTIC",
+      "sufficiency": "SUPPORTED_WITHIN_PROFILE",
+      "freshness": {
+        "status": "CURRENT",
+        "checked_at": "2026-12-03T16:03:30.801303Z",
+        "reasons": [],
+        "valid_from": null,
+        "valid_until": null
+      },
+      "visibility": [
+        "partner-statements"
+      ],
+      "origin": "code",
+      "snapshot": "GIT_COMMIT",
+      "repository": "partner-statements",
+      "commit": "446f4ec388305f3f2f58adcc2e9aa3089700ff5c",
+      "blob": "87e1f86debda08035560206e8b59353648e75bbf",
+      "content_sha256": "ff377633575749ba4fec37a66528b464528ccde471bb94f2813af98146a12e55",
+      "path": "client.py",
+      "start_line": 3,
+      "end_line": 6
+    }
+  ],
+  "relationships": [
+    {
+      "id": "rel:1e86782e33ad7a0383c38b3ff6430fc3c93d4924",
+      "kind": "calls",
+      "source": {
+        "kind": "service",
+        "installation_id": "payout-demo",
+        "environment": "synthetic",
+        "service": "partner-statements"
+      },
+      "target": {
+        "kind": "operation",
+        "installation_id": "payout-demo",
+        "environment": "synthetic",
+        "service": "payouts",
+        "method": "GET",
+        "route": "/v1/payouts/export"
+      },
+      "status": "STALE",
+      "origins": [
+        "code"
+      ],
+      "evidence_refs": [
+        "ev:1c70b0d3ef8fc495287ae57fd734700385000f3b",
+        "ev:5c140188b0ba86f8385e35106be849d8b9dee7e7"
+      ],
+      "freshness": {
+        "status": "STALE",
+        "checked_at": "2026-12-03T16:03:30.801303Z",
+        "reasons": [],
+        "valid_from": null,
+        "valid_until": null
+      },
+      "change_origin": "code_scan",
+      "visibility": [
+        "partner-statements",
+        "payouts"
+      ]
+    }
+  ],
+  "model": null,
+  "costs": {
+    "model_calls": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "reserved_micro": null,
+    "currency": null
+  },
+  "timings": {
+    "started_at": "2026-12-03T16:03:30.347465Z",
+    "finished_at": "2026-12-03T16:03:30.801067Z",
+    "seconds": {
+      "analysis": 0.45360320999998294
+    }
+  }
+}

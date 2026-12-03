@@ -56,6 +56,41 @@ def _ro(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
 
 
+def publication_mode(config: Path) -> str | None:
+    """Read saved generated configuration; missing/corrupt mode is not evidence of dry run."""
+    try:
+        mode = json.loads(config.read_text(encoding="utf-8")).get("publication", "dry_run")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return mode if mode in ("dry_run", "live") else None
+
+
+def unresolved_create(state: Path) -> bool:
+    """Read durable uncertain-create evidence, including older in-flight intent schemas."""
+    path = state / DATABASES["service"]
+    if not path.exists():
+        return False
+    try:
+        db = _ro(path)
+        try:
+            # These tracker paths use durable create holds. GitHub's different
+            # retry contract is out of scope; missing legacy IDs stay conservative.
+            scope = " AND (resource_id LIKE 'jira:%' OR resource_id LIKE 'bitbucket:%')"
+            resources = {row[1] for row in db.execute("PRAGMA table_info(resources)")}
+            if "create_unknown_at" in resources and db.execute(
+                    "SELECT 1 FROM resources WHERE create_unknown_at IS NOT NULL"
+                    + (scope if "resource_id" in resources else "") + " LIMIT 1").fetchone():
+                return True
+            intents = {row[1] for row in db.execute("PRAGMA table_info(intents)")}
+            return {"state", "operation"} <= intents and db.execute(
+                "SELECT 1 FROM intents WHERE operation='create' AND state='SENDING'"
+                + (scope if "resource_id" in intents else "") + " LIMIT 1").fetchone() is not None
+        finally:
+            db.close()
+    except sqlite3.Error:
+        raise BackupError("publication_evidence_unreadable") from None
+
+
 def schemas(state: Path) -> dict:
     """{"service_store": int|None, "graph_store": int|None} read from the files themselves."""
     out = {"service_store": None, "graph_store": None}

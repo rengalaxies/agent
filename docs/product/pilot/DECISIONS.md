@@ -71,3 +71,7 @@ Acceptance requires: explicit-link selection, no link traversal, text/table
 extraction, version-bound evidence, access-denied handling, image/attachment
 exclusion and a Jira result with source references. Connector implementation
 and live qualification are pending.
+
+## 3 декабря: что проверяем первым
+
+Первым проверяем вывод старого API из эксплуатации. Широкий анализ релизов и повторение постмортемов остаются альтернативами. Ставка не на подпись и не на SDK: найти неучтённого потребителя и получить актуальное подтверждение от владельца без выдачи чужого исходного кода. [Причины выбора, сравнение и критерий отказа](API-RETIREMENT-PASSPORT.md).

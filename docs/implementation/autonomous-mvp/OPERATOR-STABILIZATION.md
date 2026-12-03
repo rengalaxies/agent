@@ -8,7 +8,7 @@ credentials, running production services, or changing `infra/cloudru/box/release
 - `/healthz` is HTTP liveness. `/readyz` reports worker readiness. A ready worker may still be blocked on an upstream provider.
 - On the existing authorized local connection, query `GET /status/queue` with the same bearer token as `/status`. It gives active counts, oldest work age, retries, expired leases and successful reconciliation watermark by provider. The endpoint returns aggregates, not work item IDs or bodies.
 - Healthy idle work has no active work and fresh cursors. Work due with a rising oldest age points to queue lag. A provider with an overdue cursor needs a connector check, even when the worker is green. For a paginated Jira scan, a partial page is progress, not a completed provider watermark.
-- Confirm diagnosis in the existing protected status before retrying work. An uncertain create is different from a confirmed refusal. For Jira/Kaiten, check the bound issue/card and native comment before authorizing a second comment. Do not delete state or clear the ambiguity as a routine retry.
+- Confirm diagnosis in the existing protected status before retrying work. An uncertain create is different from a confirmed refusal. For Jira/Kaiten, check the bound issue/card and native comment before authorizing a second comment. Do not delete state or clear the ambiguity as a routine retry. Box refuses a downgrade with unresolved live create evidence when the target cannot be identified as guard-aware. An older backup does not erase a potential remote side effect. A standalone/manual swap is outside this protection.
 
 ## Review the dependency finding
 

@@ -38,6 +38,8 @@ class RollbackBoundary(unittest.TestCase):
         self.box.layout, self.box.release = self.layout, self.layout.release("new")
         self.box.manifest, self.box.manifest_sha = self.new, "b" * 64
         self.box.supervisor = mock.Mock()
+        self.box.supervisor.active.return_value = False
+        self.box.supervisor.pid.return_value = None
         self.box.out = lambda *args: None
         self.box.save({"active": recovery.record(self.new, "b" * 64),
                        "history": [recovery.record(self.old, "c" * 64)]})
@@ -81,6 +83,107 @@ class RollbackBoundary(unittest.TestCase):
                 self.box.pre_update_backup(recovery.record(self.old, "c" * 64))
         self.box.supervisor.stop.assert_called_once()
         self.box.supervisor.start.assert_not_called()
+
+    def mark_unknown(self):
+        with sqlite3.connect(self.layout.state / "service/service.sqlite") as db:
+            db.execute("ALTER TABLE resources ADD COLUMN create_unknown_at REAL")
+            db.execute("UPDATE resources SET create_unknown_at=17")
+
+    def publication(self, name, mode):
+        path = self.layout.bindings(name) / "service.json"
+        config.write_json(path, {**json.loads(path.read_text()), "publication": mode})
+
+    def test_live_release_only_rollback_refuses_before_touching_running_writer(self):
+        self.old["contracts"]["recovery"] = self.new["contracts"]["recovery"]
+        self.publication("new", "live")
+        self.publication("old", "live")
+        self.mark_unknown()
+        with mock.patch.object(cli.rel, "verify_tree", return_value=(self.old, "c" * 64)), \
+                mock.patch.object(self.box, "activate") as activate:
+            with self.assertRaisesRegex(cli.Failed, "unresolved_live_create"):
+                self.box.rollback(self.cfg, "old")
+        self.box.supervisor.stop.assert_not_called()
+        activate.assert_not_called()
+        self.assertIsNone(recovery.pending(self.layout.state))
+        self.assertEqual(recovery.read_identity(self.layout.state)["writer"]["name"], "new")
+        with sqlite3.connect(self.layout.state / "service/service.sqlite") as db:
+            self.assertEqual(db.execute("SELECT create_unknown_at FROM resources").fetchone(), (17,))
+
+    def test_dry_run_unknown_does_not_block_release_only_rollback(self):
+        self.old["contracts"]["recovery"] = self.new["contracts"]["recovery"]
+        self.publication("new", "dry_run")
+        self.publication("old", "dry_run")
+        self.mark_unknown()
+        with mock.patch.object(cli.rel, "verify_tree", return_value=(self.old, "c" * 64)), \
+                mock.patch.object(self.box, "activate", return_value={"process_ready": True, "problems": []}):
+            result = self.box.rollback(self.cfg, "old")
+        self.assertEqual(result["mode"], "release_only")
+        self.box.supervisor.stop.assert_called_once()
+
+    def test_clean_backup_does_not_erase_ambiguous_live_create_racing_stop(self):
+        archived = self.matching_backup()
+        self.publication("new", "live")
+        # A live writer can persist its unknown result while the stop drains.
+        self.box.supervisor.stop.side_effect = self.mark_unknown
+        before = recovery.read_identity(self.layout.state)
+        with mock.patch.object(cli.rel, "verify_tree", return_value=(self.old, "c" * 64)), \
+                mock.patch.object(self.box, "activate") as activate, \
+                mock.patch.object(box_state, "restore", wraps=box_state.restore) as restore:
+            with self.assertRaisesRegex(cli.Failed, "unresolved_live_create"):
+                self.box.rollback(self.cfg, "old", backup_name=archived["name"])
+        self.box.supervisor.stop.assert_called_once()
+        restore.assert_not_called()
+        activate.assert_not_called()
+        self.assertEqual(recovery.read_identity(self.layout.state), before)
+        self.assertIsNone(recovery.pending(self.layout.state))
+        with sqlite3.connect(self.layout.state / "service/service.sqlite") as db:
+            self.assertEqual(db.execute("SELECT create_unknown_at FROM resources").fetchone(), (17,))
+
+    def test_unknown_live_create_in_selected_backup_refuses_before_switch(self):
+        self.mark_unknown()
+        self.publication("old", "live")
+        self.matching_backup()
+        with sqlite3.connect(self.layout.state / "service/service.sqlite") as db:
+            db.execute("UPDATE resources SET create_unknown_at=NULL")
+        with mock.patch.object(cli.rel, "verify_tree", return_value=(self.old, "c" * 64)), \
+                mock.patch.object(self.box, "activate") as activate:
+            with self.assertRaisesRegex(cli.Failed, "unresolved_live_create"):
+                self.box.rollback(self.cfg, "old")
+        self.box.supervisor.stop.assert_not_called()
+        activate.assert_not_called()
+
+    def test_identical_publisher_without_matching_strict_backend_does_not_prove_guard(self):
+        self.new["files"] = {"app/src/agent_service/publisher.py": "a" * 64,
+                             "app/src/agent_service/queue.py": "b" * 64}
+        self.old["files"] = dict(self.new["files"])
+        self.assertFalse(self.box.target_preserves_create_guard(self.old))
+
+    def test_rollback_never_activates_after_failed_stop(self):
+        self.old["contracts"]["recovery"] = self.new["contracts"]["recovery"]
+        self.box.supervisor.pid.return_value = 1234
+        with mock.patch.object(cli.rel, "verify_tree", return_value=(self.old, "c" * 64)), \
+                mock.patch.object(self.box, "activate") as activate:
+            with self.assertRaisesRegex(cli.Failed, "rollback_writer_not_stopped"):
+                self.box.rollback(self.cfg, "old")
+        activate.assert_not_called()
+
+    def test_systemd_transport_failure_is_not_a_stopped_worker(self):
+        supervisor = cli.Systemd(self.layout)
+        self.box.supervisor = supervisor
+        with mock.patch.object(supervisor, "_ctl", side_effect=["", RuntimeError("unavailable")]):
+            with self.assertRaisesRegex(cli.Failed, "rollback_writer_not_stopped"):
+                self.box.stop_for_rollback()
+
+    def test_publication_check_reads_committed_marker_from_wal(self):
+        path = self.layout.state / "service/service.sqlite"
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("ALTER TABLE resources ADD COLUMN create_unknown_at REAL")
+        db.execute("UPDATE resources SET create_unknown_at=9")
+        db.commit()
+        self.assertTrue(Path(str(path) + "-wal").exists())
+        self.assertTrue(box_state.unresolved_create(self.layout.state))
 
     def test_equal_semantics_keeps_queue_and_history_without_backup(self):
         self.old["contracts"]["recovery"] = self.new["contracts"]["recovery"]

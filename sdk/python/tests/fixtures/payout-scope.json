@@ -1,0 +1,20 @@
+{
+  "installation_id": "payout-demo",
+  "environment": "synthetic",
+  "request_id": "payout-sdk-demo",
+  "resource_version": "pr:a617e9a660f08b3b252d9ceb0ab49946",
+  "repositories": [
+    "finance-recon",
+    "partner-statements",
+    "payout-monitor",
+    "payouts"
+  ],
+  "ownership_sources": [
+    "installation_mapping"
+  ],
+  "provider_revision": {
+    "repository": "payouts",
+    "base_sha": "60e23b58e03e911f71b004a845fe249759df80ec",
+    "head_sha": "24ec2e4ca574ffe2af2582abb2f0ec7f71bc31da"
+  }
+}

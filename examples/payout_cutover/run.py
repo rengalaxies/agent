@@ -117,7 +117,7 @@ def stages_view(job, *, expected_id=None):
             "checks_executed": any(f.get("test_executed", False) for f in result.get("findings", []))}
 
 
-def replay(root):
+def replay(root, *, include_raw=False):
     root = root.resolve()
     roots, pins, migrated, retired, final = repositories(root)
     ownership = root / "ownership.json"
@@ -163,11 +163,15 @@ def replay(root):
             rule(status == 202, f"{provider} accepted signed delivery {number}")
             drain()
 
-        def published(resource):
+        raw_pr_results = []
+
+        def published(resource, *, record_raw=False):
             row = service.store.resource(resource)
             rule(row is not None and row["published_generation"] == row["generation"], "latest result published")
             result = service.store.published_result(resource, row["generation"] + 1)
             rule(result is not None, "latest result persists")
+            if include_raw and record_raw:
+                raw_pr_results.append(result[2])
             return stages_view({"result": result[2], "generation": result[0]}, expected_id=row["comment_id"])
 
         def github_pr(head, action, serial):
@@ -179,7 +183,7 @@ def replay(root):
             deliver("github", serial, {"action": action, "number": NUMBER,
                     "repository": {"full_name": names[PAYOUTS]}, "pull_request": pr},
                     {"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": f"demo-pr-{serial}"})
-            return published(f"github:{names[PAYOUTS]}#{NUMBER}")
+            return published(f"github:{names[PAYOUTS]}#{NUMBER}", record_raw=True)
 
         # Initialize global settings before any result is published; later runs measure scoped refresh.
         service.reconcile()
@@ -199,7 +203,11 @@ def replay(root):
         refresh = service.reconcile()
         drain()
         d = published(f"jira:{ISSUE}")
-        rule(refresh["graph_reanalysed"] == 1, "second Jira refresh schedules affected result")
+        automatic_pr = published(f"github:{names[PAYOUTS]}#{NUMBER}")
+        rule(refresh["graph_reanalysed"] == 2 and d["generation"] > b["generation"]
+             and automatic_pr["generation"] > c["generation"], "the affected Jira issue and open GitHub PR refresh")
+        rule(automatic_pr["comment_id"] == c["comment_id"] and automatic_pr["consumers"] == [],
+             "PR refresh uses the existing comment")
         # This new provider PR revision changes only release notes; the endpoint diff stays the same.
         e = github_pr(final, "synchronize", 2)
         rule(len(jira.comments[ISSUE]) == 1 and jira.comments[ISSUE][0]["id"] == jira_original_id,
@@ -217,7 +225,8 @@ def replay(root):
             "jira": {"created": 1, "updates": jira.count("PUT", JIRA_PATH + r"/\d+"),
                      "stages": [a, b, d], "final_text": adf_text(jira.comments[ISSUE][0]["body"])},
             "pr": {"created": 1, "updates": github.count("PATCH", r"/repos/demo/payouts/issues/comments/\d+"),
-                   "stages": [c, e]},
+                   "stages": [c, e], "automatic_refresh": automatic_pr},
+            **({"raw_pr_results": raw_pr_results} if include_raw else {}),
         }
 
 
